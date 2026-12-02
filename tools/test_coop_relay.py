@@ -107,6 +107,9 @@ class RelayTest(unittest.TestCase):
             for invalid in (b" ../Bad 3 - 0", b" Upper NaN - 0", b" - 1 - 0", b" Upper 10001 - 0"):
                 a.sendall(b"ACT " + body + invalid + b"\n")
             suffix = b" CoopClip_MoveUpper_2 3 CoopClip_WeaponEquipOn_4 12"
+            near = b"1 0 0 0.3 0 1 0 0.8 0 0 1 -0.2"
+            a.sendall(b"ACT " + body + suffix + b" Weapon_Sword_001 " + MTX + b" - - - - -\n")
+            suffix += b" Weapon_Sword_001 " + near + b" B34 " + near + b" - - - - -"
             a.sendall(b"ACT " + body + suffix + b"\n")
             self.assertEqual(rx.readline(), b"ACT " + aid + b" " + body + suffix + b"\n")
             self.assertEqual(legacy.readline(), b"MTX " + aid + b" " + body + b"\n")
@@ -141,7 +144,7 @@ class RelayTest(unittest.TestCase):
         with relay() as port, peer(port) as (sock, lines, _, nonce):
             sock.sendall(auth(nonce))
             self.assertEqual(lines.readline(), b"WELCOME\n")
-            sock.sendall(b"X" * 401)
+            sock.sendall(b"X" * 3001)
             self.assertEqual(lines.readline(), b"")
 
 

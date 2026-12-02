@@ -467,7 +467,13 @@ def player_clips(files):
     return clips
 
 
-def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None):
+def apply_combat_targets(model, targets):
+    # The pause actor's extra banks are face/color, not Link's upper/equip masks.
+    model.root[1] = [l for l in model.root[1] if l[0] != crc('AnmTarget')]
+    model.root[1].append([targets[0], targets[1][:3], targets[2]])
+
+
+def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None, targets=None):
     """The new pack's files and, for each file new to the game, (path, the game file whose size entry it starts
     from, that file's length, the new length). With anim = (ASList name, its files) the actor plays those
     sequences instead of a list derived from look's (a worn piece)."""
@@ -489,6 +495,17 @@ def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None):
         users[key][2] = theirs[key][2]
     for key in DUMMY:
         users[key][2] = 'Dummy'
+    model_size = []
+    if targets is not None:
+        src = 'Actor/ModelList/%s.bmodellist' % users['ModelUser'][2]
+        _, raw, align = files.pop(src)
+        model = Aamp(raw)
+        apply_combat_targets(model, targets)
+        dst = 'Actor/ModelList/%s.bmodellist' % name
+        modified = model.write()
+        files[dst] = (dst, modified, align)
+        users['ModelUser'][2] = name
+        model_size.append((dst, src, len(raw), len(modified)))
     # Keep the monk's behaviour without making its NPC auto-label visible on the ghost.
     gp_path = 'Actor/GeneralParamList/%s.bgparamlist' % users['GParamUser'][2]
     gp = Aamp(files[gp_path][1])
@@ -503,7 +520,7 @@ def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None):
         users['ASUser'][2] = anim[0]
         new = ('Actor/ActorLink/%s.bxml' % name, link.write(), files[donor_link][2])
         return [f for n, f in files.items() if n not in links] + anim[1] + [new, gp_out], \
-            [(new[0], donor_link, len(files[donor_link][1]), len(new[1])), gp_size]
+            [(new[0], donor_link, len(files[donor_link][1]), len(new[1])), gp_size] + model_size
     # the menu Link has no sequence the monk's AI asks for: its own list under the ghost's name gets one
     look_as = 'Actor/ASList/%s.baslist' % theirs['ASUser'][2]
     idle_as = 'Actor/AS/%s.bas' % IDLE_AS
@@ -522,7 +539,7 @@ def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None):
     derived = [(n, src, len(files[src][1]), len(d)) for (n, d, _), src in zip(out[-2:], (donor_link, look_as))]
     # The single-clip resource needs its own size entry; use the game's animation parser overhead.
     derived += [(n, idle_as, len(files[idle_as][1]), len(d)) for n, d, _ in recordings]
-    return out + recordings + [gp_out], derived + [gp_size]
+    return out + recordings + [gp_out], derived + [gp_size] + model_size
 
 
 def build_actor_info(info, name, look_name=LOOK):
@@ -583,11 +600,14 @@ def build(romfs, out_dir, name):
     donor, look = yaz0_decompress(donor_z), yaz0_decompress(read(pack_rel % LOOK))
     title = dict((n, b) for n, b, _ in sarc_read(read('Pack/TitleBG.pack')))
     player = {n: b for n, b, _ in sarc_read(yaz0_decompress(title[pack_rel % 'GameROMPlayer']))}
-    files, derived = build_pack(donor, look, name, clips=player_clips(player))
+    player_model = next((b for n, b in player.items() if n.startswith('Actor/ModelList/')), None)
+    targets = next((l for l in Aamp(player_model).root[1] if l[0] == crc('AnmTarget')), None) if player_model else None
+    files, derived = build_pack(donor, look, name, clips=player_clips(player), targets=targets)
     packs = {name: sarc_write(files)}
     anim = (name, [f for f in files if f[0].startswith(('Actor/ASList/%s.' % name, 'Actor/AS/%s_' % name))])
     for key, piece in PIECES.items():
-        piece_files, piece_derived = build_pack(donor, yaz0_decompress(read(pack_rel % piece)), name + key, piece, anim)
+        piece_files, piece_derived = build_pack(donor, yaz0_decompress(read(pack_rel % piece)), name + key,
+                                               piece, anim, targets=targets)
         packs[name + key] = sarc_write(piece_files)
         derived += piece_derived
     weapons = {}  # copy name: weapon

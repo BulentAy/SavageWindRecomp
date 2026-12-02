@@ -5,8 +5,8 @@ each game update (the VFR hook in `runtime/hle/coop.c`) hands Link's 3x4 matrix
 to the worker and places one ghost actor (`SAVAGEWIND_COOP_ACTOR`, default
 `CoopPlayer` from `tools/coop_ghost_assets.py`, loaded with
 `SAVAGEWIND_ROMFS_OVERLAY`) at the first remote peer's pose: spawned once a
-pose arrives within 120 m, translation interpolated 120 ms behind the newest
-pose with the newest rotation, written to the actor matrix every update, and
+pose arrives within 120 m, translation and rotation interpolated 120 ms
+behind receipt time, written to the actor matrix every update, and
 deleted on `BYE` or after 2 s without poses. World exits and reboots forget the
 actor without touching it. `[coop] TRACK` lines (10 per second) log local and
 remote positions, the placed pose and the next-update readback error.
@@ -20,40 +20,31 @@ remote positions, the placed pose and the next-update readback error.
   not encrypt traffic or authenticate the server; captured challenges and
   digests permit offline guessing. Do not publish or port-forward the relay.
 
-The worker authenticates with `HELLO`/`VER`/`AUTH`/`WELCOME` and sends `MTX`
-with the optional 101–111 locomotion state (0 means unavailable). On BOTW 1.9.0
-it appends the active clip key and source frame at up to 20 Hz for idle, ground
-movement, turning, jumping, falling and landing. The key names a skeletal
-leaf in Link's actual animation graph, including start and stop clips. The
-ghost and its worn pieces seek to the same phase at their buffered pose time.
-Outside these sequences, or when a clip is missing, the receiver uses the
-coarse state. The worker never reads guest memory.
+The worker authenticates with `HELLO`/`VER`/`AUTH`/`WELCOME`. If the relay
+acknowledges `CAP ACT`, it sends `ACT` snapshots at up to 20 Hz. Each contains
+the player matrix, coarse locomotion state, body/upper/equip clip keys and
+frames, and six gear slots. Each gear slot is `-` or a weapon name and
+actor-relative matrix, optionally followed by a grip joint (`B10`, `B34`,
+`B92`, `B104`) and a joint-relative matrix. The relay adds the peer ID.
+Peers without the capability still receive `MTX` and separate `WPN` records.
 
-Rebuild the overlay with `python tools/coop_ghost_assets.py` and use the
-updated relay and both updated clients. The tool generates the clip aliases
-from the local RomFS and disables only the ghost NPC's automatic name label.
-Never share the overlay. The strongest skeletal clip is mirrored, not the
-full blend of simultaneous clips, secondary layers or foot IK.
+On BOTW 1.9.0 the ghost and its worn pieces seek the strongest skeletal clip
+in each mirrored layer at the same buffered pose time. This includes attacks,
+jump and spin attacks, shield actions, bow and weapon equip. Very short clips
+can fall between snapshots. Full blend weights, IK, facial animation, and
+cosmetic bowstring/arrow behavior are not mirrored; climb, swim and glide use
+representative clips. The worker never reads guest memory.
 
-Worn weapons travel as `WPN <slot> <Weapon_name> <3x4 pose>` (or `WPN <slot> -`
-for an emptied slot; slots 0–5). The sender finds the `Weapon_*` actors the
-game keeps on its Link (sword, sheath, shield, bow, quiver; near Link's axis and
-off the ground) and sends each one's pose in Link's frame, so the same record
-puts it on the back or in the hand. Changed slots go first, at most 10 records
-per second, and worn slots are repeated about every 2 s for a late peer. The
-relay forwards valid records as `WPN <id> ...` (name `Weapon_` plus up to 16
-letters, digits or `_`, rigid rotation, translation within 4 m); older clients
-ignore them. The receiver places a `CoopW_<kind>_<n>` copy (built by
-`tools/coop_ghost_assets.py` from each weapon pack with a model) at the
-ghost's pose times that relative pose every update, replaces it when the name
-changes and deletes it with the ghost. A weapon with its own skeleton (Bokoblin
-arms) plays its held pose, `Equiped`.
+Weapon copies follow the real grip or stowed pose: the game thread reads
+Link's weapon attach data, measures the attached item against the rendered
+wrist or back joint, and uses that joint on the ghost when available. Gear
+falls back to the buffered actor-relative matrix when the joint is unavailable.
+The worn sword, shield and bow are identified by ownership, not by proximity.
+Accessories without a weapon owner (sheath and quiver) use nearby model binds.
 
-The animation bridge is optional and version-pinned to BOTW 1.9.0. Rebuild
-an existing idle-only overlay with `python tools/coop_ghost_assets.py`.
-The new sequences use locally installed Link clips; never share the overlay.
-Climb, swim and glide use representative clips, not the full player animation
-blend graph or a visible paraglider.
+Regenerate the overlay with `python tools/coop_ghost_assets.py` and use the
+updated relay and both updated clients. The tool generates clip aliases and
+weapon actor copies from the local RomFS. Never share the overlay.
 
 To watch two instances on one PC (each with copies of the save and settings,
 windowed at 960x540), build the overlay once and run

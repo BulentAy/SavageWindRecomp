@@ -58,6 +58,7 @@ static const char *const sequences[] = {
 };
 _Static_assert(sizeof sequences / sizeof *sequences == COOP_ANIM_GLIDE - COOP_ANIM_IDLE + 1, "locomotion table");
 static struct { uint64_t vtable, data; char name[64]; } *as_name;
+static float *bone_result;
 // The AS hook can run on a different guest thread. Publish the actor and its state together.
 static _Atomic uint64_t observed_as;
 static bool anim_bridge;
@@ -65,18 +66,18 @@ static struct {
     float x, z, speed;
     double ms;
     CoopAnim last;
-    char last_clip[64];
+    char last_clip[COOP_CLIP_LAYERS][64];
 } gait;
 static struct {
     uint32_t peer;
     unsigned n, spawns, updates;
     double last_ms;  // newest pose, game-thread receive time
-    struct { double ms; CoopAnim anim; CoopClip clip; float m[12]; } ring[SAMPLES];  // oldest first
+    struct { double ms; CoopNetEvent sample; } ring[SAMPLES];  // oldest first
     enum Ghost state;
-    char playing[64];
+    char playing[COOP_CLIP_LAYERS][64];
     bool gone, wrote;
     uint64_t link, creator, actor, deadline;
-    struct { uint64_t actor; char playing[64]; bool off; } piece[PIECES];
+    struct { uint64_t actor; char playing[COOP_CLIP_LAYERS][64]; bool off; } piece[PIECES];
     unsigned pending;  // 1 + the piece whose creation is pending, 0 none
     uint64_t piece_deadline;
     float put[12], err_max, link_at_spawn[3];
@@ -93,7 +94,7 @@ static struct {
     float logged[COOP_GEAR_SLOTS][3];  // relative position last logged (a move of 30 cm is logged: drawn/sheathed)
 } worn;
 static struct {
-    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; bool off; } slot[COOP_GEAR_SLOTS];
+    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; unsigned bone; bool off; } slot[COOP_GEAR_SLOTS];
     unsigned pending;  // 1 + the slot whose creation is pending, 0 none
     uint64_t deadline;
 } carried;
@@ -104,6 +105,7 @@ RT_ON_RESET(coop_reset) {
     g_coop_local = 0;
     scratch = NULL;
     as_name = NULL;
+    bone_result = NULL;
     anim_bridge = false;
     atomic_store(&observed_as, 0);
     memset(&gait, 0, sizeof gait);
@@ -234,7 +236,7 @@ static bool call(Cpu *c, const char *name, uint64_t fn, const uint64_t *args, si
         return false;
     }
     *result = ret;
-    LOG("[coop] CALL %s cpu=preserved\n", name);
+    if (name) LOG("[coop] CALL %s cpu=preserved\n", name);
     return true;
 }
 
@@ -336,15 +338,20 @@ static CoopAnim local_anim(uint64_t link, const float m[12]) {
     return anim;
 }
 
-// BOTW 1.9.0: bank 0, track 0 owns the body graph; its cells point to the live frame controllers.
+// BOTW 1.9.0: body/upper graphs in banks 0/1 and equip in bank 2. Bow aim/fire override upper track 1.
 typedef struct { uint32_t n, pad; uint64_t data; } AsTable;
 typedef struct { uint8_t child, frame, blend, flags; float weight, blend_factor; } AsCell;
 typedef struct { uint32_t flags; float current, previous, rate, first, end; } AsFrame;
 _Static_assert(sizeof(AsTable) == 16 && sizeof(AsCell) == 12 && sizeof(AsFrame) == 24, "AS ABI");
 
-static uint64_t as_track(uint64_t as) {
+static uint64_t as_track(uint64_t as, unsigned bank, unsigned track) {
+    uint32_t count;
     uint64_t banks = as ? read_ptr(as + 0xc0) : 0;
-    return banks ? read_ptr(banks + 0x28) : 0;
+    if (!banks || !control_mem_peek(as + 0xb8, &count, sizeof count) || bank >= count) return 0;
+    banks += 0x50 * bank;
+    if (!control_mem_peek(banks + 0x20, &count, sizeof count) || track >= count) return 0;
+    uint64_t tracks = read_ptr(banks + 0x28);
+    return tracks ? tracks + 0x98 * track : 0;
 }
 
 static bool as_sequence(uint64_t track, char *name, size_t size) {
@@ -379,10 +386,8 @@ static bool mirrored_sequence(const char *seq) {
     return false;
 }
 
-static CoopClip local_clip(uint64_t link) {
+static CoopClip local_clip(uint64_t track) {
     CoopClip clip = {0};
-    if (!anim_bridge) return clip;
-    uint64_t track = as_track(read_ptr(link + 0x560));
     char seq[32];
     if (!as_sequence(track, seq, sizeof seq) || !mirrored_sequence(seq)) return clip;
     AsTable table[3];
@@ -407,8 +412,7 @@ static CoopClip local_clip(uint64_t link) {
     return clip;
 }
 
-static void seek_clip(uint64_t as, const CoopClip *clip) {
-    uint64_t track = as_track(as);
+static void seek_clip(uint64_t track, const CoopClip *clip) {
     char active[64];
     AsTable table[3];
     uint8_t index;
@@ -425,11 +429,9 @@ static void seek_clip(uint64_t as, const CoopClip *clip) {
 }
 
 // The ghost and all worn pieces use the same sampled clip and phase.
-static void animate(Cpu *c, CoopAnim anim, const CoopClip *clip) {
+static void animate(Cpu *c, CoopAnim anim, const CoopClip clips[COOP_CLIP_LAYERS]) {
     if (!anim_bridge || strcmp(test_actor, "CoopPlayer")) return;
     const char *fallback = sequences[(anim ? anim : COOP_ANIM_IDLE) - COOP_ANIM_IDLE];
-    bool exact = !strncmp(clip->name, "CoopClip_", 9);
-    const char *name = exact ? clip->name : fallback;
     if (!as_name) {
         uint64_t vt = read_ptr(g_site.coop_string_vtable_slot);
         if (!vt) return;
@@ -439,28 +441,40 @@ static void animate(Cpu *c, CoopAnim anim, const CoopClip *clip) {
     }
     for (int p = -1; p < PIECES; p++) {
         uint64_t actor = p < 0 ? ghost.actor : ghost.piece[p].actor;
-        char *playing = p < 0 ? ghost.playing : ghost.piece[p].playing;
         uint64_t as = actor ? read_ptr(actor + 0x560) : 0;
         if (!as) continue;
-        if (strcmp(playing, name)) {
-            uint64_t result, args[] = {as, (uintptr_t)as_name, UINT32_MAX, UINT32_MAX, 1};
-            strcpy(as_name->name, name);
-            if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
-            if (exact) {
-                char active[64] = {0};
-                if (!as_sequence(as_track(as), active, sizeof active) || strcmp(active, name)) {
-                    if (p < 0) LOG("[coop] CLIP MISS %s\n", name);
-                    strcpy(as_name->name, fallback);
-                    if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
-                } else if (p < 0) {
-                    LOG("[coop] CLIP RX t=%.1f peer=%u %s frame=%.2f\n", now_ms(), ghost.peer, name, clip->frame);
+        for (unsigned bank = 0; bank < COOP_CLIP_LAYERS; bank++) {
+            char *playing = p < 0 ? ghost.playing[bank] : ghost.piece[p].playing[bank];
+            const CoopClip *clip = &clips[bank];
+            if (bank == 1 && !clip->name[0]) clip = &clips[0];
+            bool exact = !strncmp(clip->name, "CoopClip_", 9);
+            if (bank == 2 && !exact) { playing[0] = 0; continue; } // equip bank clears itself at the end
+            if (bank && !as_track(as, bank, 0)) continue;
+            const char *name = exact ? clip->name : fallback;
+            uint64_t track = as_track(as, bank, 0);
+            if (strcmp(playing, name)) {
+                uint64_t result, args[] = {as, (uintptr_t)as_name, bank, 0, 1};
+                strcpy(as_name->name, name);
+                if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
+                if (exact) {
+                    char active[64] = {0};
+                    if (!as_sequence(track, active, sizeof active) || strcmp(active, name)) {
+                        if (p < 0) LOG("[coop] CLIP MISS bank=%u %s\n", bank, name);
+                        if (bank < 2) {
+                            strcpy(as_name->name, fallback);
+                            if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
+                        }
+                    } else if (p < 0) {
+                        LOG("[coop] CLIP RX t=%.1f peer=%u bank=%u %s frame=%.2f\n", now_ms(), ghost.peer, bank,
+                            name, clip->frame);
+                    }
+                } else if (p < 0 && bank == 0) {
+                    LOG("[coop] ANIM RX peer=%u state=%d %s\n", ghost.peer, anim ? anim : COOP_ANIM_IDLE, name);
                 }
-            } else if (p < 0) {
-                LOG("[coop] ANIM RX peer=%u state=%d %s\n", ghost.peer, anim ? anim : COOP_ANIM_IDLE, name);
+                strcpy(playing, name);
             }
-            strcpy(playing, name);
+            if (exact) seek_clip(track, clip);
         }
-        if (exact) seek_clip(as, clip);
     }
 }
 
@@ -471,7 +485,7 @@ static void forget_ghost(const char *why) {
     ghost.state = GHOST_NONE;  // (a pending handle's scratch is abandoned, never reused)
     ghost.actor = ghost.creator = 0;
     ghost.wrote = false;
-    ghost.playing[0] = 0;
+    memset(ghost.playing, 0, sizeof ghost.playing);
     memset(ghost.piece, 0, sizeof ghost.piece);
     ghost.pending = 0;
     memset(&carried, 0, sizeof carried);
@@ -505,9 +519,9 @@ static void spawn_pieces(Cpu *c, uint64_t creator, uint64_t frame, const float a
             return;
         }
         ghost.piece[p].actor = actor;
-        if (strncmp(ghost.playing, "CoopClip_", 9)) {  // legacy clips have no shared frame to seek to
-            ghost.playing[0] = 0;
-            for (int q = 0; q < PIECES; q++) ghost.piece[q].playing[0] = 0;
+        if (strncmp(ghost.playing[0], "CoopClip_", 9)) {  // legacy clips have no shared frame to seek to
+            memset(ghost.playing, 0, sizeof ghost.playing);
+            for (int q = 0; q < PIECES; q++) memset(ghost.piece[q].playing, 0, sizeof ghost.piece[q].playing);
         }
         LOG("[coop] PIECE ALIVE update=%llu %s\n", (unsigned long long)frame, piece_name(p));
         return;
@@ -542,7 +556,38 @@ static void compose(const float g[12], const float r[12], float out[12]) {
             out[i * 4 + j] = g[i * 4] * r[j] + g[i * 4 + 1] * r[4 + j] + g[i * 4 + 2] * r[8 + j] + (j == 3) * g[i * 4 + 3];
 }
 
-static void scan_gear(uint64_t link, const float l[12]) {
+// BOTW 1.9.0 shares Link's primary rig between Player and PauseMenuPlayer.
+// These are the only indices we ask that rig for; peer data cannot pick another model or joint.
+static const struct { const char *name; unsigned index, target; } grip_bones[] = {
+    // The player runs hand IK against Weapon_L/R; the ghost does not. Anchor the measured grip to its rendered wrist.
+    {"Weapon_L", 26, 10}, {"Weapon_R", 50, 34}, {"Pod_A", 92, 92}, {"Pod_B", 104, 104},
+};
+
+static bool bone_pose(Cpu *c, uint64_t actor, unsigned bone, float out[12]) {
+    unsigned i = 0;
+    while (i < sizeof grip_bones / sizeof *grip_bones && grip_bones[i].target != bone) i++;
+    if (i == sizeof grip_bones / sizeof *grip_bones) return false;
+    uint64_t model = read_ptr(actor + 0x4e0);
+    uint64_t array = model ? read_ptr(model + 0x40) : 0;
+    uint64_t wrap = array ? read_ptr(array) : 0;
+    uint64_t obj = wrap ? read_ptr(wrap) : 0;
+    uint64_t vt = obj ? read_ptr(obj) : 0, fn;
+    float root[12];
+    // AArch64 entries need only instruction alignment, unlike object pointers.
+    if (!vt || !control_mem_peek(vt + 0x70, &fn, sizeof fn) || !dispatch_lookup(fn) || !pose(actor, root)) return false;
+    if (!bone_result) bone_result = hle_alloc(12 * sizeof *bone_result);
+    if (!bone_result) return false;
+    bone_result[3] = NAN;
+    uint64_t args[] = {obj, (uintptr_t)bone_result, bone}, ignored;
+    if (!call(c, NULL, fn, args, 3, &ignored)) return false;
+    for (int k = 0; k < 12; k++) if (!isfinite(bone_result[k]) || !isfinite(root[k])) return false;
+    if (distance((float[]){root[3], root[7], root[11]}, (float[]){bone_result[3], bone_result[7], bone_result[11]}) > 3)
+        return false;
+    memcpy(out, bone_result, 12 * sizeof *out);
+    return true;
+}
+
+static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
     uint64_t creator = read_ptr(g_site.coop_actor_creator), sentinel = creator + 0x38;
     uint32_t meta[2];
     if (!creator || !control_mem_peek(sentinel + 0x10, meta, sizeof meta) || meta[0] > 20000 || meta[1] > 0x2000 ||
@@ -558,10 +603,31 @@ static void scan_gear(uint64_t link, const float l[12]) {
         if (a == link || !control_mem_peek(a + 0x1c, name, sizeof name) || memcmp(name, "Weapon_", 7) ||
             !memchr(name, 0, sizeof name) || !actor_calc(a) || !pose(a, w)) continue;
         relative(l, w, seen[n].g.m);
+        const uint64_t bind = read_ptr(a + 0x4d0), block = read_ptr(a + 0x938);
+        const uint64_t owner = block ? read_ptr(block + 0x48) : 0;
         const float *r = seen[n].g.m;
-        // shortcut: "on Link" = near his axis and off the ground (a weapon on a rack at chest height passes too);
-        // check the pouch's equipped items if that shows up.
-        if (hypotf(r[3], r[11]) > 0.9f || r[7] < 0.3f || r[7] > 2.2f) continue;
+        // shortcut: sheaths/quivers lack the weapon owner link; resolve their model-bind parent before supporting nearby accessory wearers.
+        bool accessory = !strncmp(name, "Weapon_Quiver_", 14) || strstr(name, "sheath_") || strstr(name, "Sheath_");
+        if (!bind || (owner != link && (!accessory || hypotf(r[3], r[11]) > 1.2f || r[7] < -0.5f || r[7] > 2.5f)))
+            continue;
+        seen[n].g.bone = 0;
+        memset(seen[n].g.grip, 0, sizeof seen[n].g.grip);
+        uint16_t index[2];
+        uint64_t text;
+        char bone_name[16];
+        if (control_mem_peek(bind + 0x60, index, sizeof index) && !index[0] &&
+            control_mem_peek(bind + 0x28, &text, sizeof text) && control_mem_peek(text, bone_name, sizeof bone_name)) {
+            for (unsigned j = 0; j < sizeof grip_bones / sizeof *grip_bones; j++) {
+                const char *bone = grip_bones[j].name;
+                if (index[1] != grip_bones[j].index || memcmp(bone_name, bone, strlen(bone) + 1)) continue;
+                float b[12];
+                if (bone_pose(c, link, grip_bones[j].target, b)) {
+                    relative(b, w, seen[n].g.grip);
+                    seen[n].g.bone = grip_bones[j].target;
+                }
+                break;
+            }
+        }
         memcpy(seen[n].g.name, name, sizeof name);
         seen[n++].actor = a;
     }
@@ -623,9 +689,8 @@ static bool delete_gear(Cpu *c) {
 }
 
 // The ghost's weapons, each update while it is alive and placed at g.
-static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, const float g[12]) {
-    CoopGear in[COOP_GEAR_SLOTS];
-    if (coop_net_peer_gear(in) != ghost.peer) memset(in, 0, sizeof in);
+static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, const float g[12],
+                       const CoopGear in[COOP_GEAR_SLOTS]) {
     gear_wake(c, frame);
     int request_slot = -1;
     for (int s = 0; s < COOP_GEAR_SLOTS; s++) {
@@ -642,12 +707,19 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             LOG("[coop] GEAR RX peer=%u slot=%d %s -> %s\n", ghost.peer, s, sl->name[0] ? sl->name : "-",
                 in[s].name[0] ? in[s].name : "-");
             sl->actor = 0;
+            sl->bone = 0;
             sl->off = false;
             memcpy(sl->name, in[s].name, sizeof sl->name);
         }
         if (sl->actor && frame > sl->woke) {
-            float at[12];
-            compose(g, in[s].m, at);
+            float at[12], bone[12];
+            unsigned bound = in[s].bone && bone_pose(c, ghost.actor, in[s].bone, bone) ? in[s].bone : 0;
+            if (bound != sl->bone) {
+                LOG("[coop] GEAR GRIP slot=%d %s bone=%u\n", s, sl->name, bound);
+                sl->bone = bound;
+            }
+            if (bound) compose(bone, in[s].grip, at);
+            else compose(g, in[s].m, at);
             control_mem_poke(sl->actor + 0x398, at, sizeof at);
         } else if (!sl->actor && sl->name[0] && !sl->off && request_slot < 0) request_slot = s;
     }
@@ -684,9 +756,7 @@ static void drain(void) {
         // Batched arrivals need distinct receive stamps so interpolation can traverse their samples.
         double ms = ghost.n ? fmax(now, ghost.ring[ghost.n - 1].ms + MIN_GAP_MS) : now;
         ghost.ring[ghost.n].ms = fmin(ms, now + DELAY_MS / 2);
-        ghost.ring[ghost.n].anim = e.anim;
-        ghost.ring[ghost.n].clip = e.clip;
-        memcpy(ghost.ring[ghost.n++].m, e.m, sizeof e.m);
+        ghost.ring[ghost.n++].sample = e;
         ghost.last_ms = now;
         ghost.gone = false;
     }
@@ -716,25 +786,34 @@ static bool blend_rotation(float out[12], const float *p, const float *q, double
     return true;
 }
 
-static CoopAnim target_pose(float out[12], CoopClip *clip) {
+static void blend_pose(float out[12], const float *p, const float *q, double f) {
+    if (!blend_rotation(out, p, q, f)) memcpy(out, q, 12 * sizeof *out);
+    for (int k = 3; k < 12; k += 4) out[k] = (float)(p[k] + f * (q[k] - p[k]));
+}
+
+static CoopNetEvent target_pose(void) {
     double t = now_ms() - DELAY_MS;
-    memcpy(out, ghost.ring[ghost.n - 1].m, 12 * sizeof *out);
     unsigned i = ghost.n - 1;
     while (i && ghost.ring[i - 1].ms > t) i--;
-    if (!i || ghost.ring[i].ms <= t) {
-        memcpy(out, ghost.ring[i].m, 12 * sizeof *out);
-        *clip = ghost.ring[i].clip;
-        return ghost.ring[i].anim;
-    }
+    if (!i || ghost.ring[i].ms <= t) return ghost.ring[i].sample;
     double a = ghost.ring[i - 1].ms, b = ghost.ring[i].ms, f = b > a ? (t - a) / (b - a) : 1;
-    if (!blend_rotation(out, ghost.ring[i - 1].m, ghost.ring[i].m, f)) memcpy(out, ghost.ring[i].m, 12 * sizeof *out);
-    for (int k = 3; k < 12; k += 4)
-        out[k] = (float)(ghost.ring[i - 1].m[k] + f * (ghost.ring[i].m[k] - ghost.ring[i - 1].m[k]));
-    *clip = ghost.ring[i - 1].clip;
-    const CoopClip *next = &ghost.ring[i].clip;
-    if (clip->name[0] && !strcmp(clip->name, next->name) && next->frame >= clip->frame)
-        clip->frame += (float)f * (next->frame - clip->frame);
-    return ghost.ring[i - 1].anim;
+    const CoopNetEvent *p = &ghost.ring[i - 1].sample, *q = &ghost.ring[i].sample;
+    CoopNetEvent out = *p;
+    blend_pose(out.m, p->m, q->m, f);
+    for (unsigned bank = 0; bank < COOP_CLIP_LAYERS; bank++) {
+        CoopClip *clip = &out.clips[bank];
+        const CoopClip *next = &q->clips[bank];
+        if (clip->name[0] && !strcmp(clip->name, next->name) && next->frame >= clip->frame)
+            clip->frame += (float)f * (next->frame - clip->frame);
+    }
+    if (p->has_gear && q->has_gear)
+        for (unsigned s = 0; s < COOP_GEAR_SLOTS; s++) {
+            if (!p->gear[s].name[0] || strcmp(p->gear[s].name, q->gear[s].name)) continue;
+            blend_pose(out.gear[s].m, p->gear[s].m, q->gear[s].m, f);
+            if (p->gear[s].bone && p->gear[s].bone == q->gear[s].bone)
+                blend_pose(out.gear[s].grip, p->gear[s].grip, q->gear[s].grip, f);
+        }
+    return out;
 }
 
 // One remote ghost, on the game thread: spawn near Link, place it every update, remove it when the peer goes.
@@ -755,13 +834,23 @@ static void net_update(Cpu *c) {
     if (link != ghost.link) { forget_ghost("Link changed"); ghost.link = link; gait.ms = 0; }
     float xyz[3] = {m[3], m[7], m[11]};
     CoopAnim anim = local_anim(link, m);
-    CoopClip clip = local_clip(link);
-    if (strcmp(gait.last_clip, clip.name)) {
-        if (clip.name[0]) LOG("[coop] CLIP TX t=%.1f %s frame=%.2f\n", now_ms(), clip.name, clip.frame);
-        strcpy(gait.last_clip, clip.name);
+    CoopClip clips[COOP_CLIP_LAYERS] = {0};
+    if (anim_bridge) {
+        uint64_t as = read_ptr(link + 0x560);
+        clips[0] = local_clip(as_track(as, 0, 0));
+        clips[1] = local_clip(as_track(as, 1, 1));
+        if (strncmp(clips[1].name, "CoopClip_Bow", 12) && strncmp(clips[1].name, "CoopClip_SquatBow", 17))
+            clips[1] = local_clip(as_track(as, 1, 0));
+        clips[2] = local_clip(as_track(as, 2, 0));
+        for (unsigned i = 0; i < COOP_CLIP_LAYERS; i++) {
+            if (!strcmp(gait.last_clip[i], clips[i].name)) continue;
+            if (clips[i].name[0]) LOG("[coop] CLIP TX t=%.1f bank=%u %s frame=%.2f\n", now_ms(), i,
+                                      clips[i].name, clips[i].frame);
+            strcpy(gait.last_clip[i], clips[i].name);
+        }
+        scan_gear(c, link, m);
     }
-    coop_net_push(m, anim, &clip);
-    if (frame % 3 == 0) scan_gear(link, m);
+    coop_net_push(m, anim, clips);
     uint64_t creator = read_ptr(g_site.coop_actor_creator);
     if (ghost.state != GHOST_NONE && creator != ghost.creator) { forget_ghost("ActorCreator changed"); return; }
     bool log = ++ghost.updates % LOG_EVERY == 0;
@@ -815,8 +904,8 @@ static void net_update(Cpu *c) {
         }
         return;
     }
-    float want[12];
-    anim = target_pose(want, &clip);
+    CoopNetEvent remote = target_pose();
+    const float *want = remote.m;
     float at[3] = {want[3], want[7], want[11]};
     if (ghost.state == GHOST_NONE) {
         uint64_t mgr = read_ptr(g_site.coop_heap_mgr);
@@ -833,7 +922,7 @@ static void net_update(Cpu *c) {
         return;
     }
     if (ghost.state != GHOST_ALIVE || !is_actor(ghost.actor, link)) return;
-    animate(c, anim, &clip);
+    animate(c, remote.anim, remote.clips);
     float yaw = yaw_deg(want), step = fabsf(remainderf(yaw - ghost.yaw, 360.0f));
     double ms = now_ms();
     if (ghost.wrote) {
@@ -845,18 +934,19 @@ static void net_update(Cpu *c) {
     }
     ghost.yaw = yaw;
     ghost.yaw_ms = ms;
-    ghost.wrote = control_mem_poke(ghost.actor + 0x398, want, sizeof want);
+    ghost.wrote = control_mem_poke(ghost.actor + 0x398, want, sizeof remote.m);
     for (int p = 0; p < PIECES; p++)
-        if (ghost.piece[p].actor) control_mem_poke(ghost.piece[p].actor + 0x398, want, sizeof want);
-    memcpy(ghost.put, want, sizeof want);
+        if (ghost.piece[p].actor) control_mem_poke(ghost.piece[p].actor + 0x398, want, sizeof remote.m);
+    memcpy(ghost.put, want, sizeof remote.m);
     if (anim_bridge && !strcmp(test_actor, "CoopPlayer")) {
         if (!carried.pending) spawn_pieces(c, creator, frame, at);
-        carry_gear(c, creator, frame, link, want);
+        if (!remote.has_gear && coop_net_peer_gear(remote.gear) != ghost.peer) memset(remote.gear, 0, sizeof remote.gear);
+        carry_gear(c, creator, frame, link, want, remote.gear);
     }
     if (log) {
         unsigned tx, rx;
         coop_net_counts(&tx, &rx);
-        const float *r = ghost.ring[ghost.n - 1].m;
+        const float *r = ghost.ring[ghost.n - 1].sample.m;
         LOG("[coop] TRACK t=%.1f update=%llu link=(%.3f,%.3f,%.3f) link_yaw=%.2f tx=%u rx=%u remote=(%.3f,%.3f,%.3f) "
             "ghost=(%.3f,%.3f,%.3f) readback_max=%.4f written=%d remote_yaw=%.2f ghost_yaw=%.2f yaw_step_max=%.3f "
             "yaw_rate_max=%.0f yaw_still=%u/%u\n", now_ms(), (unsigned long long)frame, xyz[0], xyz[1], xyz[2],

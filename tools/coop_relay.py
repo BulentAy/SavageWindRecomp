@@ -12,6 +12,7 @@ import secrets
 import socket
 
 MAX_LINE = 400
+MAX_ACTION = 3000
 MAX_CLIENTS = 16
 MAX_PENDING = 16 * 1024
 DECIMAL = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -60,8 +61,25 @@ def gear(fields):
         all(abs(float(fields[2 + i])) <= GEAR_REACH for i in (3, 7, 11))
 
 
-async def read_fields(reader):
+def action_gear(fields):
+    for slot in range(GEAR_SLOTS):
+        if not fields:
+            return False
+        size = 1 if fields[0] == b"-" else 13
+        if not gear([str(slot).encode(), *fields[:size]]):
+            return False
+        fields = fields[size:]
+        if size == 13 and fields and fields[0] in (b"B10", b"B34", b"B92", b"B104"):
+            if not gear([str(slot).encode(), b"Weapon_Grip", *fields[1:13]]):
+                return False
+            fields = fields[13:]
+    return not fields
+
+
+async def read_fields(reader, action=False):
     line = await reader.readuntil(b"\n")
+    if len(line) > MAX_LINE + 1 and not (action and line.startswith(b"ACT ")):
+        raise ValueError("oversize record")
     if any(not (32 <= b <= 126 or b in (9, 11, 12, 13)) for b in line[:-1]):
         raise ValueError("non-ASCII record")
     return line.split()
@@ -113,7 +131,7 @@ async def serve(host, port, password):
             now = asyncio.get_running_loop().time
             last, tokens = now(), 30.0
             while True:
-                fields = await read_fields(reader)
+                fields = await read_fields(reader, writer in action_clients)
                 t = now()
                 tokens = min(30.0, tokens + (t - last) * 30.0) - 1
                 last = t
@@ -124,13 +142,14 @@ async def serve(host, port, password):
                     writer.write(b"CAP ACT\n")
                     continue
                 if fields[:1] == [b"ACT"]:
-                    if writer not in action_clients or len(fields) != 20 or not matrix(fields[1:14]) or not all(
-                            clip_pair(*fields[i:i + 2]) for i in (14, 16, 18)):
+                    if writer not in action_clients or len(fields) < 20 or not matrix(fields[1:14]) or not all(
+                            clip_pair(*fields[i:i + 2]) for i in (14, 16, 18)) or (
+                            len(fields) != 20 and not action_gear(fields[20:])):
                         continue
                     action = b" ".join((b"ACT", pid, *fields[1:])) + b"\n"
                     stop = 14 if fields[14] == b"-" else 16
                     legacy = b" ".join((b"MTX", pid, *fields[1:stop])) + b"\n"
-                    if len(action) <= MAX_LINE + 1:
+                    if len(action) <= MAX_ACTION + 1:
                         broadcast(writer, legacy, action)
                     continue
                 if not (fields[:1] == [b"MTX"] and matrix(fields[1:]) or fields[:1] == [b"WPN"] and gear(fields[1:])):
@@ -150,7 +169,7 @@ async def serve(host, port, password):
             connections -= 1
             action_clients.discard(writer)
 
-    async with await asyncio.start_server(handle, host, port, family=socket.AF_INET, limit=MAX_LINE) as server:
+    async with await asyncio.start_server(handle, host, port, family=socket.AF_INET, limit=MAX_ACTION) as server:
         ip, bound_port = server.sockets[0].getsockname()
         print(f"LISTEN {ip} {bound_port}", flush=True)
         await server.serve_forever()

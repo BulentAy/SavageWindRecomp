@@ -94,6 +94,11 @@ int main(int argc, char **argv) {
                         assert(event.clips[1].frame == (float)sample + 0.25f);
                         assert(!!event.clips[2].name[0] == !!(sample % 2));
                     }
+                    if (sample > 1) {
+                        assert(event.has_gear && !event.gear[0].name[0] && !event.gear[2].name[0]);
+                        assert(event.gear[3].m[3] == (float)(sample % 20) / 16.0f);
+                        assert(event.gear[3].bone == 34 && event.gear[3].grip[3] == event.gear[3].m[3]);
+                    }
                     last = sample;
                     if (++received == goal) {
                         unsigned tx, rx;
@@ -113,6 +118,13 @@ int main(int argc, char **argv) {
                     {.name = "CoopClip_MoveAttentionUpper_4", .frame = (float)seq + 0.25f}};
                 snprintf(clips[0].name, sizeof clips[0].name, "CoopClip_Move_%d", seq % 3);
                 if (seq % 2) clips[2] = (CoopClip){"CoopClip_WeaponEquipOff_3", (float)seq};
+                for (int s = 3; s < COOP_GEAR_SLOTS; s++) {
+                    worn[s] = sword(me);
+                    worn[s].m[3] = (float)(seq % 20) / 16.0f;
+                    worn[s].bone = 34;
+                    memcpy(worn[s].grip, worn[s].m, sizeof worn[s].grip);
+                }
+                coop_net_set_gear(worn);
                 assert(coop_net_push(matrix, 101 + seq % 11, clips));
             }
             if (round == 2 && received >= goal && seq >= 12) {

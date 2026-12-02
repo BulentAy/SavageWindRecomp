@@ -22,12 +22,25 @@ typedef struct {
 
 enum { COOP_CLIP_LAYERS = 3 };
 
+// Worn weapons (WPN records): the Weapon_* actors on a Link, each with its pose in that Link's frame (row-major
+// 3x4, |translation| <= COOP_GEAR_REACH m), so a ghost carries them on its back or in its hand. Name "" = empty.
+enum { COOP_GEAR_SLOTS = 6, COOP_GEAR_NAME = 24 };
+#define COOP_GEAR_REACH 4.0f
+typedef struct {
+    char name[COOP_GEAR_NAME];
+    float m[12];
+    unsigned bone;      // ACT only, 0 = use the actor-relative pose above
+    float grip[12];      // weapon relative to that bone
+} CoopGear;
+
 typedef struct {
     enum { COOP_NET_JOIN, COOP_NET_POSE, COOP_NET_LEFT } type;
     uint32_t id;
     uint64_t received_ms; // local monotonic time, not a wire timestamp
     CoopAnim anim;
     CoopClip clips[COOP_CLIP_LAYERS];
+    bool has_gear;       // synchronized ACT gear, not the legacy WPN stream
+    CoopGear gear[COOP_GEAR_SLOTS];
     float m[12];         // POSE only, row-major 3x4
 } CoopNetEvent;
 
@@ -38,14 +51,6 @@ bool coop_net_pop(CoopNetEvent *event);
 // MTX records handed to the socket / valid remote poses queued, since start (diagnostics).
 void coop_net_counts(unsigned *sent, unsigned *received);
 
-// Worn weapons (WPN records): the Weapon_* actors on a Link, each with its pose in that Link's frame (row-major
-// 3x4, |translation| <= COOP_GEAR_REACH m), so a ghost carries them on its back or in its hand. Name "" = empty.
-enum { COOP_GEAR_SLOTS = 6, COOP_GEAR_NAME = 24 };
-#define COOP_GEAR_REACH 4.0f
-typedef struct {
-    char name[COOP_GEAR_NAME];
-    float m[12];
-} CoopGear;
 // Game thread: our current gear (sent by the worker, changed slots first). Copies under a short lock.
 void coop_net_set_gear(const CoopGear gear[COOP_GEAR_SLOTS]);
 // The current remote peer's gear; returns its id, 0 when none (cleared when it leaves).

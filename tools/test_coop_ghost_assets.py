@@ -110,6 +110,16 @@ def snapshot(root):
 
 
 class Formats(unittest.TestCase):
+    def test_action_targets_replace_menu_and_piece_masks(self):
+        mask = g.Aamp(as_list('Body'))
+        mask.root[1].append([g.crc('AnmTarget'), [[0, [], []], [1, [], []], [2, [], []], [3, [], []]], []])
+        targets = mask.root[1][-1]
+        model = g.Aamp(as_list('ModelUnchanged'))
+        model.root[1].append([g.crc('AnmTarget'), [[99, [], []]], []])
+        g.apply_combat_targets(model, targets)
+        assert model.root[1][-1][1] == targets[1][:3]
+        assert model.root[1][1][2][0][1][0][2] == 'ModelUnchanged'
+
     def test_yaz0_literal(self):
         for data in (b'', b'a', bytes(range(256)) * 3):
             z = g.yaz0_literal(data, 0x80)

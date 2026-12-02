@@ -34,7 +34,7 @@ typedef int Sock;
 #endif
 #endif
 
-enum { LINE_MAX_BYTES = 400, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000 };
+enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 3000, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000 };
 typedef struct {
     atomic_uint head, tail;
     CoopNetEvent data[QUEUE_SIZE];
@@ -86,11 +86,14 @@ void coop_net_counts(unsigned *sent, unsigned *received) {
     *received = atomic_load(&net.received);
 }
 
+static void copy_local_gear(CoopGear out[COOP_GEAR_SLOTS]);
+
 bool coop_net_push(const float m[12], CoopAnim anim, const CoopClip clips[COOP_CLIP_LAYERS]) {
     if (!atomic_load(&net.running) || !room(&net.tx)) return false;
     CoopNetEvent event = {.received_ms = now_ms(), .anim = anim};
     memcpy(event.m, m, sizeof event.m);
     if (clips) memcpy(event.clips, clips, sizeof event.clips);
+    copy_local_gear(event.gear);
     enqueue(&net.tx, &event);
     return true;
 }
@@ -103,6 +106,12 @@ static struct {
     CoopGear out[COOP_GEAR_SLOTS], in[COOP_GEAR_SLOTS];
     uint32_t in_peer;
 } gear = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void copy_local_gear(CoopGear out[COOP_GEAR_SLOTS]) {
+    pthread_mutex_lock(&gear.lock);
+    memcpy(out, gear.out, sizeof gear.out);
+    pthread_mutex_unlock(&gear.lock);
+}
 
 void coop_net_set_gear(const CoopGear g[COOP_GEAR_SLOTS]) {
     pthread_mutex_lock(&gear.lock);
@@ -154,7 +163,7 @@ typedef struct {
     uint64_t deadline, last_pose, next_tx, tx_deadline, next_gear;
     unsigned used, sent, pending, gear_turn;
     CoopGear gear_sent[COOP_GEAR_SLOTS];
-    char line[LINE_MAX_BYTES + 1], out[LINE_MAX_BYTES + 2];
+    char line[ACTION_MAX_BYTES + 1], out[ACTION_MAX_BYTES + 2];
 #ifdef _WIN32
     _locale_t numeric;
 #endif
@@ -175,6 +184,8 @@ static bool gear_name(const char *name) {
            strspn(name + 7, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == n - 7;
 }
 
+static bool gear_bone(unsigned bone) { return bone == 10 || bone == 34 || bone == 92 || bone == 104; }
+
 static bool gear_pose(const float m[12]) {
     return valid_pose(m) && fabsf(m[3]) <= COOP_GEAR_REACH && fabsf(m[7]) <= COOP_GEAR_REACH &&
            fabsf(m[11]) <= COOP_GEAR_REACH;
@@ -194,20 +205,24 @@ static bool wire_float(Session *s, const char *num, float *out) {
     return true;
 }
 
+static unsigned read_gear(Session *s, CoopGear *g, char **f, unsigned n) {
+    if (!n) return 0;
+    if (!strcmp(f[0], "-")) return 1;
+    if (n < 13 || !gear_name(f[0])) return 0;
+    for (unsigned i = 0; i < 12; i++)
+        if (!wire_float(s, f[i + 1], &g->m[i])) return 0;
+    if (!gear_pose(g->m)) return 0;
+    strcpy(g->name, f[0]);
+    return 13;
+}
+
 // WPN <id> <slot> - | WPN <id> <slot> <name> <12 numbers>, from the remote whose poses we follow.
 static void gear_record(Session *s, char **f, unsigned n) {
     // shortcut: one remote at a time, like MTX; a peer table comes with multiple ghosts.
     if ((n != 4 && n != 16) || !s->peer || id_of(f[1]) != s->peer || strlen(f[2]) != 1 || f[2][0] < '0' ||
         f[2][0] >= '0' + COOP_GEAR_SLOTS) return;
     CoopGear g = {0};
-    if (n == 4 && strcmp(f[3], "-")) return;
-    if (n == 16) {
-        if (!gear_name(f[3])) return;
-        for (unsigned i = 0; i < 12; i++)
-            if (!wire_float(s, f[i + 4], &g.m[i])) return;
-        if (!gear_pose(g.m)) return;
-        strcpy(g.name, f[3]);
-    }
+    if (read_gear(s, &g, f + 3, n - 3) != n - 3) return;
     pthread_mutex_lock(&gear.lock);
     if (gear.in_peer != s->peer) {
         memset(gear.in, 0, sizeof gear.in);
@@ -228,9 +243,7 @@ static bool gear_moved(const CoopGear *a, const CoopGear *b) {
 // Returns the length (0: nothing to send, < 0: error) and whether a slot had changed.
 static int gear_line(Session *s, bool *changed) {
     CoopGear now[COOP_GEAR_SLOTS];
-    pthread_mutex_lock(&gear.lock);
-    memcpy(now, gear.out, sizeof now);
-    pthread_mutex_unlock(&gear.lock);
+    copy_local_gear(now);
     int slot = -1;
     for (unsigned k = 0; k < COOP_GEAR_SLOTS; k++) {
         unsigned i = (s->gear_turn + k) % COOP_GEAR_SLOTS;
@@ -286,7 +299,7 @@ static bool clip_pair(Session *s, CoopClip *clip, const char *name, const char *
 }
 
 static bool record(Session *s, uint64_t now) {
-    char *f[21], *p = s->line;
+    char *f[21 + 26 * COOP_GEAR_SLOTS], *p = s->line;
     const char *ws = " \t\v\f\r";
     unsigned n = 0;
     while (*(p += strspn(p, ws))) {
@@ -325,7 +338,7 @@ static bool record(Session *s, uint64_t now) {
         gear_record(s, f, n);
         return true;
     }
-    bool action = n == 21 && s->action && !strcmp(f[0], "ACT");
+    bool action = n >= 21 && s->action && !strcmp(f[0], "ACT");
     if (!action && ((n != 14 && n != 15 && n != 17) || strcmp(f[0], "MTX"))) return true;
     uint32_t id = id_of(f[1]);
     // shortcut: one remote at a time, replace with a peer table for multiple actors.
@@ -352,6 +365,24 @@ static bool record(Session *s, uint64_t now) {
     }
     for (unsigned layer = 0; layer < (action ? COOP_CLIP_LAYERS : n == 17 ? 1 : 0); layer++)
         if (!clip_pair(s, &event.clips[layer], f[15 + 2 * layer], f[16 + 2 * layer], action)) return true;
+    if (action && n > 21) {
+        unsigned pos = 21;
+        for (unsigned i = 0; i < COOP_GEAR_SLOTS; i++) {
+            unsigned used = read_gear(s, &event.gear[i], f + pos, n - pos);
+            if (!used) return true;
+            pos += used;
+            if (used == 13 && pos < n && f[pos][0] == 'B') {
+                unsigned bone = id_of(f[pos++] + 1);
+                if (!gear_bone(bone) || n - pos < 12) return true;
+                for (unsigned k = 0; k < 12; k++)
+                    if (!wire_float(s, f[pos++], &event.gear[i].grip[k])) return true;
+                if (!gear_pose(event.gear[i].grip)) return true;
+                event.gear[i].bone = bone;
+            }
+        }
+        if (pos != n) return true;
+        event.has_gear = true;
+    }
     if (!valid_pose(event.m)) return true;
     s->last_pose = now;
     // Reserve one slot for LEFT even when the consumer stops draining poses.
@@ -447,11 +478,45 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
             if (n <= 0 || n > LINE_MAX_BYTES - 12 - len) return false;
             len += n;
         }
-        if (s->action) memcpy(s->out, "ACT", 3);
+        if (s->action) {
+            memcpy(s->out, "ACT", 3);
+            for (unsigned i = 0; i < COOP_GEAR_SLOTS; i++) {
+                CoopGear *g = &local->gear[i];
+                g->name[COOP_GEAR_NAME - 1] = 0;
+                const float *r = g->m;
+                if (!gear_name(g->name) || !gear_pose(r)) {
+                    s->out[len++] = ' ';
+                    s->out[len++] = '-';
+                    continue;
+                }
+                const char *fmt_gear = " %s %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g";
+#define SAMPLE_ARGS g->name, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]
+#ifdef _WIN32
+                int n = _snprintf_l(s->out + len, sizeof s->out - len, fmt_gear, s->numeric, SAMPLE_ARGS);
+#else
+                int n = snprintf(s->out + len, sizeof s->out - len, fmt_gear, SAMPLE_ARGS);
+#endif
+#undef SAMPLE_ARGS
+                if (n <= 0 || n > ACTION_MAX_BYTES - 24 - len) return false;
+                len += n;
+                if (!gear_bone(g->bone) || !gear_pose(g->grip)) continue;
+                const float *p = g->grip;
+                const char *fmt_grip = " B%u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g";
+#define GRIP_ARGS g->bone, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]
+#ifdef _WIN32
+                n = _snprintf_l(s->out + len, sizeof s->out - len, fmt_grip, s->numeric, GRIP_ARGS);
+#else
+                n = snprintf(s->out + len, sizeof s->out - len, fmt_grip, GRIP_ARGS);
+#endif
+#undef GRIP_ARGS
+                if (n <= 0 || n > ACTION_MAX_BYTES - 24 - len) return false;
+                len += n;
+            }
+        }
         s->out[len++] = '\n';
         s->sent = 0;
         s->pending = (unsigned)len;
-        s->next_tx = now + (local->clips[0].name[0] || local->clips[1].name[0] || local->clips[2].name[0]
+        s->next_tx = now + (s->action || local->clips[0].name[0]
                             ? POSE_MS / 2 : POSE_MS);
         atomic_fetch_add(&net.sent, 1);
         s->tx_deadline = now + TIMEOUT_MS;
@@ -461,7 +526,7 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
         bool changed;
         int len = gear_line(s, &changed);
         if (len < 0 || len > LINE_MAX_BYTES + 1) return false;
-        s->next_gear = now + (changed ? POSE_MS : 3 * POSE_MS);  // with MTX at most 20 records/s
+        s->next_gear = now + (changed ? 2 * POSE_MS : 3 * POSE_MS);  // leave headroom under the relay's rate limit
         if (len) {
             s->sent = 0;
             s->pending = (unsigned)len;
@@ -486,7 +551,9 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
             s->used = 0;
             if (!record(s, now)) return false;
         } else {
-            if (s->used == LINE_MAX_BYTES || (!(ch >= 32 && ch <= 126) &&
+            unsigned limit = s->action && s->used >= 4 && !memcmp(s->line, "ACT ", 4)
+                ? ACTION_MAX_BYTES : LINE_MAX_BYTES;
+            if (s->used == limit || (!(ch >= 32 && ch <= 126) &&
                 ch != '\t' && ch != '\v' && ch != '\f' && ch != '\r')) return false;
             s->line[s->used++] = (char)ch;
         }

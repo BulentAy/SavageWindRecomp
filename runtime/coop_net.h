@@ -4,9 +4,10 @@
 
 // Lifecycle on the host thread, with the game-side caller quiescent at start.
 // No endpoint means no worker. A successful start does not imply authentication.
-bool coop_net_start(void);
+bool coop_net_start(const char *build_id);
 void coop_net_stop(void);
 bool coop_net_connected(void);
+const char *coop_net_error(void);  // permanent refusal, or NULL
 
 // Values in the optional v5 MTX field. Keep unknown/legacy values out of the playback table.
 typedef enum {

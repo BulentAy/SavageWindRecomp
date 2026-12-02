@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 
+VERSION = b"6 cd57b23fa4bbad65 1"  # transport, main NSO build prefix, co-op schema
 MAX_LINE = 400
 MAX_ACTION = 3000
 MAX_CLIENTS = 16
@@ -111,10 +112,10 @@ async def serve(host, port, password):
         challenge = secrets.token_hex(8).encode("ascii")
 
         async def handshake():
-            writer.write(b"HELLO " + pid + b" 5 " + challenge + b"\n")
+            writer.write(b"HELLO " + pid + b" 6 " + challenge + b" cd57b23fa4bbad65 1\n")
             version = await read_fields(reader)
-            if version != [b"VER", b"5"]:
-                writer.write(b"REFUSE 5\n" if version[:1] == [b"VER"] else b"DENY\n")
+            if version != [b"VER", *VERSION.split()]:
+                writer.write(b"REFUSE " + VERSION + b"\n" if version[:1] == [b"VER"] else b"DENY\n")
                 return False
             auth = await read_fields(reader)
             digest = hashlib.sha256(challenge + password).hexdigest().encode("ascii")

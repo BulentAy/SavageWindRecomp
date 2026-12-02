@@ -31,14 +31,15 @@ def relay(port=0):
 @contextmanager
 def peer(port):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as sock, sock.makefile("rb") as lines:
-        hello, pid, version, challenge = lines.readline().split()
-        assert hello == b"HELLO" and int(pid) > 0 and version == b"5" and len(challenge) == 16
+        hello, pid, version, challenge, build, feature = lines.readline().split()
+        assert (build, feature) == (b"cd57b23fa4bbad65", b"1")
+        assert hello == b"HELLO" and int(pid) > 0 and version == b"6" and len(challenge) == 16
         int(challenge, 16)
         yield sock, lines, pid, challenge
 
 
 def auth(challenge, password=PASSWORD):
-    return b"VER 5\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
+    return b"VER 6 cd57b23fa4bbad65 1\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
 
 
 class RelayTest(unittest.TestCase):
@@ -56,15 +57,17 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(lines.readline(), b"")
             with peer(port) as (other, response, _, second_nonce):
                 self.assertNotEqual(nonce, second_nonce)
-                other.sendall(b"VER 5\nMTX " + MTX + b"\n")
+                other.sendall(b"VER 6 cd57b23fa4bbad65 1\nMTX " + MTX + b"\n")
                 self.assertEqual(response.readline(), b"DENY\n")
                 self.assertEqual(response.readline(), b"")
 
     def test_refuses_wrong_version(self):
-        with relay() as port, peer(port) as (sock, lines, _, _):
-            sock.sendall(b"VER 4\n")
-            self.assertEqual(lines.readline(), b"REFUSE 5\n")
-            self.assertEqual(lines.readline(), b"")
+        with relay() as port:
+            for version in (b"VER 5", b"VER 6 0123456789abcdef 1", b"VER 6 cd57b23fa4bbad65 2"):
+                with peer(port) as (sock, lines, _, _):
+                    sock.sendall(version + b"\n")
+                    self.assertEqual(lines.readline(), b"REFUSE 6 cd57b23fa4bbad65 1\n")
+                    self.assertEqual(lines.readline(), b"")
 
     def test_split_coalesced_forward_with_id_no_echo_and_bye(self):
         with relay() as port, peer(port) as (b, rx, bid, bnonce):

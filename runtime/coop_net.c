@@ -1,4 +1,4 @@
-// Native v5 pose transport. Only the worker touches sockets or wire bytes.
+// Native co-op transport. Only the worker touches sockets or wire bytes.
 #include "coop_net.h"
 #include "update_crypto.h"
 #include <locale.h>
@@ -46,7 +46,8 @@ static struct {
     atomic_bool running, connected;
     atomic_uint sent, received;
     struct sockaddr_in address;
-    char password[1025];
+    char password[1025], build[17];
+    atomic_int rejection;
     Queue tx, rx;
 } net = {.lifecycle = PTHREAD_MUTEX_INITIALIZER};
 
@@ -80,6 +81,21 @@ static uint64_t now_ms(void) {
 }
 
 bool coop_net_connected(void) { return atomic_load(&net.connected); }
+
+enum { INCOMPATIBLE = 1, BAD_PASSWORD };
+const char *coop_net_error(void) {
+    switch (atomic_load(&net.rejection)) {
+    case INCOMPATIBLE: return "Incompatible co-op version or game build";
+    case BAD_PASSWORD: return "Co-op password rejected";
+    default: return NULL;
+    }
+}
+
+static bool refuse(int reason) {
+    atomic_store(&net.rejection, reason);
+    fprintf(stderr, "[coop] %s\n", coop_net_error());
+    return false;
+}
 
 void coop_net_counts(unsigned *sent, unsigned *received) {
     *sent = atomic_load(&net.sent);
@@ -277,9 +293,7 @@ static void auth(Session *s, const char *challenge) {
     uc_sha256_update(&sha, challenge, 16);
     uc_sha256_update(&sha, net.password, strlen(net.password));
     uc_sha256_final(&sha, digest);
-    const char prefix[] = "VER 5\nAUTH ";
-    unsigned n = sizeof prefix - 1;
-    memcpy(s->out, prefix, n);
+    unsigned n = (unsigned)snprintf(s->out, sizeof s->out, "VER 6 %s 1\nAUTH ", net.build);
     for (unsigned i = 0; i < sizeof digest; i++) {
         s->out[n++] = hex[digest[i] >> 4];
         s->out[n++] = hex[digest[i] & 15];
@@ -309,13 +323,17 @@ static bool record(Session *s, uint64_t now) {
         if (*p) *p++ = 0;
     }
     if (s->phase == HELLO) {
-        if (n != 4 || strcmp(f[0], "HELLO") || !(s->self = id_of(f[1])) || strcmp(f[2], "5") ||
-            strlen(f[3]) != 16 || strspn(f[3], "0123456789abcdefABCDEF") != 16) return false;
+        if (n < 4 || strcmp(f[0], "HELLO") || !(s->self = id_of(f[1]))) return false;
+        if (n != 6 || strcmp(f[2], "6") || strcmp(f[4], net.build) || strcmp(f[5], "1"))
+            return refuse(INCOMPATIBLE);
+        if (strlen(f[3]) != 16 || strspn(f[3], "0123456789abcdefABCDEF") != 16) return false;
         auth(s, f[3]);
         s->phase = WELCOME;
         return true;
     }
     if (s->phase == WELCOME) {
+        if (n && !strcmp(f[0], "REFUSE")) return refuse(INCOMPATIBLE);
+        if (n == 1 && !strcmp(f[0], "DENY")) return refuse(BAD_PASSWORD);
         if (n != 1 || strcmp(f[0], "WELCOME") || s->pending) return false;
         s->phase = ONLINE;
         memcpy(s->out, "CAP ACT\n", sizeof "CAP ACT\n" - 1);
@@ -595,6 +613,7 @@ static void *worker(void *unused) {
             leave(&session, now);
             net_close(fd);
             fd = BAD_SOCKET;
+            if (coop_net_error()) break;
             retry_at = now + backoff;
             local.received_ms = 0;
         } else if (session.phase == ONLINE && fd != BAD_SOCKET) backoff = 250;
@@ -615,12 +634,15 @@ static void *worker(void *unused) {
     return NULL;
 }
 
-bool coop_net_start(void) {
+bool coop_net_start(const char *build_id) {
     const char *endpoint = getenv("SAVAGEWIND_COOP_ENDPOINT");
     if (!endpoint || !*endpoint) return false;
     pthread_mutex_lock(&net.lifecycle);
     bool ok = atomic_load(&net.running);
     if (ok) goto done;
+    atomic_store(&net.rejection, 0);
+    if (!build_id || strspn(build_id, "0123456789abcdef") < 16) { refuse(INCOMPATIBLE); goto done; }
+    memcpy(net.build, build_id, 16);
 #ifdef _WIN32
     // The Windows narrow environment is not necessarily UTF-8.
     wchar_t wide[sizeof net.password];

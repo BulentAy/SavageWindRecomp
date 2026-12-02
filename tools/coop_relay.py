@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Savage Wind v5 MTX/WPN relay. Use only on a trusted LAN or private VPN."""
+"""Savage Wind co-op relay. Use only on a trusted LAN or private VPN."""
 import argparse
 import asyncio
 import hashlib
 import hmac
+import math
 from itertools import count
 import os
 from pathlib import Path
@@ -86,24 +87,45 @@ async def read_fields(reader, action=False):
     return line.split()
 
 
+def world(fields):
+    if len(fields) != 5 or not all(DECIMAL.fullmatch(fields[i]) for i in (0, 3)):
+        return False
+    tod, timer = float(fields[0]), float(fields[3])
+    return (0 <= tod < 360 and math.isfinite(timer) and (timer == -1 or 0 <= timer <= 100000)
+            and fields[1] in (b"-1", *(bytes([i]) for i in range(48, 57)))
+            and (fields[2] == b"-1" or (fields[2].isdigit() and int(fields[2]) < 64))
+            and fields[4] in (b"-1", b"0", b"1"))
+
+
 async def serve(host, port, password):
-    online = set()
+    online = {}  # ordered by successful authentication, not by TCP accept
+    world_clients = set()
+    world_enabled = os.environ.get("SAVAGEWIND_COOP_SYNC_TIME", "1") == "1"
+    latest = None
     action_clients = set()
     connections = 0
     ids = count(1)
 
-    def broadcast(source, line, action=None):
-        for target in online - {source}:
-            if target.is_closing():
-                continue
-            payload = action if action is not None and target in action_clients else line
+    def send(target, payload):
+        if not target.is_closing():
             if target.transport.get_write_buffer_size() + len(payload) > MAX_PENDING:
                 target.transport.abort()
             else:
                 target.write(payload)
 
+    def broadcast(source, line, action=None):
+        for target in online:
+            if target is not source:
+                send(target, action if action is not None and target in action_clients else line)
+
+    def host_state(target):
+        owner = next(iter(online.values()))
+        send(target, b"HOST " + owner + (b" 1\n" if world_enabled else b" 0\n"))
+        if latest is not None and world_enabled:
+            send(target, b"WORLD " + owner + b" " + latest + b"\n")
+
     async def handle(reader, writer):
-        nonlocal connections
+        nonlocal connections, latest
         if connections >= MAX_CLIENTS:
             writer.transport.abort()
             return
@@ -128,16 +150,30 @@ async def serve(host, port, password):
         try:
             if not await asyncio.wait_for(handshake(), timeout=5):
                 return
-            online.add(writer)
+            online[writer] = pid
             now = asyncio.get_running_loop().time
             last, tokens = now(), 30.0
             while True:
-                fields = await read_fields(reader, writer in action_clients)
+                fields = await asyncio.wait_for(read_fields(reader, writer in action_clients), timeout=15)
                 t = now()
                 tokens = min(30.0, tokens + (t - last) * 30.0) - 1
                 last = t
                 if tokens < 0:
                     return
+                if fields == [b"PING"]:
+                    send(writer, b"PONG\n")
+                    continue
+                if fields == [b"CAP", b"WORLD"]:
+                    world_clients.add(writer)
+                    host_state(writer)
+                    continue
+                if fields[:1] == [b"WORLD"]:
+                    if (world_enabled and writer in world_clients and writer is next(iter(online))
+                            and world(fields[1:])):
+                        latest = b" ".join(fields[1:])
+                        for target in world_clients - {writer}:
+                            send(target, b"WORLD " + pid + b" " + latest + b"\n")
+                    continue
                 if fields == [b"CAP", b"ACT"]:
                     action_clients.add(writer)
                     writer.write(b"CAP ACT\n")
@@ -158,12 +194,17 @@ async def serve(host, port, password):
                 line = b" ".join((fields[0], pid, *fields[1:])) + b"\n"
                 if len(line) <= MAX_LINE + 1:
                     broadcast(writer, line)
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:
+            world_clients.discard(writer)
             if writer in online:
-                online.remove(writer)
+                was_host = writer is next(iter(online))
+                del online[writer]
                 broadcast(writer, b"BYE " + pid + b"\n")
+                if was_host:
+                    for target in world_clients:
+                        host_state(target)
                 writer.transport.abort()  # don't retain a stalled authenticated writer on close
             else:
                 writer.close()

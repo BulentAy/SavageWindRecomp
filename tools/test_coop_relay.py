@@ -143,6 +143,30 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(rx.readline(), b"WPN " + aid + b" 2 -\n")
             self.assertEqual(rx.readline(), b"WPN " + aid + b" 5 Weapon_Shield_001 " + near + b"\n")
 
+    def test_world_authority_follows_authentication_order(self):
+        with relay() as port, peer(port) as (late, promoted, lid, ln), peer(port) as (host, state, hid, hn):
+            host.sendall(auth(hn) + b"CAP WORLD\n")
+            self.assertEqual(state.readline(), b"WELCOME\n")
+            self.assertEqual(state.readline(), b"HOST " + hid + b" 1\n")
+            late.sendall(auth(ln) + b"CAP WORLD\n")
+            self.assertEqual(promoted.readline(), b"WELCOME\n")
+            self.assertEqual(promoted.readline(), b"HOST " + hid + b" 1\n")
+            late.sendall(b"WORLD 20 2 0 300 1\nPING\n")
+            self.assertEqual(promoted.readline(), b"PONG\n")
+            host.sendall(b"WORLD 360 2 0 300 1\nWORLD 35 2 0 300 2\nWORLD 35 2 0 300 1\n")
+            self.assertEqual(promoted.readline(), b"WORLD " + hid + b" 35 2 0 300 1\n")
+            host.shutdown(socket.SHUT_RDWR)
+            self.assertEqual(promoted.readline(), b"BYE " + hid + b"\n")
+            self.assertEqual(promoted.readline(), b"HOST " + lid + b" 1\n")
+            self.assertEqual(promoted.readline(), b"WORLD " + lid + b" 35 2 0 300 1\n")
+            with peer(port) as (back, rx, rid, rn):
+                back.sendall(auth(rn) + b"CAP WORLD\n")
+                self.assertEqual(rx.readline(), b"WELCOME\n")
+                self.assertEqual(rx.readline(), b"HOST " + lid + b" 1\n")
+                self.assertEqual(rx.readline(), b"WORLD " + lid + b" 35 2 0 300 1\n")
+                late.sendall(b"WORLD 45 1 0 301 0\n")
+                self.assertEqual(rx.readline(), b"WORLD " + lid + b" 45 1 0 301 0\n")
+
     def test_disconnects_on_oversize_unterminated_line(self):
         with relay() as port, peer(port) as (sock, lines, _, nonce):
             sock.sendall(auth(nonce))

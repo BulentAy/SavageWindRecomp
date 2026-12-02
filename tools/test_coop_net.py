@@ -38,6 +38,7 @@ def check_wire(client, env):
                     sock.sendall(b"WELCOME\nMT")
                     assert stream.get(timeout=4) == "authenticated"
                     assert lines.readline() == b"CAP ACT\n"
+                    assert lines.readline() == b"CAP WORLD\n"
                     sock.sendall(b"X 7 " + MTX + b"\nMTX 8 " + MTX.replace(b"123.5", b"NaN") +
                                  b"\nMTX 9 " + MTX + b" 104\nMTX 9 " + MTX + b" -7\n" +
                                  b"WPN 9 1 Weapon_Sword_001 " + MTX + b"\nWPN 9 7 -\nWPN 9\nWPN 9 1 Bad! -\n" +

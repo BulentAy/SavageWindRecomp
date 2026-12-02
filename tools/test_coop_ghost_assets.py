@@ -236,6 +236,14 @@ class Build(unittest.TestCase):
                  'Actor/AS/FileWait.bas': stop}
         self.assertEqual(g.player_clips(files), {'CoopClip_Move_1': 'WalkStart', 'CoopClip_Wait_0': 'WalkStop'})
 
+    def test_combat_and_upper_sequences_keep_skeletal_leaves(self):
+        names = ('CutS1', 'CutJumpSt', 'CutChargeLswordSpin', 'GuardJust', 'BowCharge', 'BowShoot',
+                 'ItemEquipLeftOff', 'WeaponEquipOn', 'WeaponEquipOff', 'MoveUpper', 'WaitAttentionUpper', 'FaceShieldGuard')
+        a = g.Aamp(as_list(*names))
+        files = {'Actor/ASList/Player.baslist': a.write()}
+        files.update({'Actor/AS/File%s.bas' % n: g.single_clip(a, n + 'Clip') for n in names})
+        self.assertEqual(g.player_clips(files), {'CoopClip_%s_0' % n: n + 'Clip' for n in names[:-1]})
+
     def test_weapon_copies(self):
         self.assertEqual(g.main(['--romfs', self.romfs, '--out', self.out, '--name', 'Ghost']), 0)
         self.assertFalse(os.path.exists(os.path.join(self.out, 'Actor/Pack/CoopW_Sword_072.sbactorpack')))  # no model

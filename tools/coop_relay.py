@@ -45,6 +45,11 @@ def matrix(fields):
                for i in range(3)) > 0
 
 
+def clip_pair(name, frame):
+    return ((name == b"-" or CLIP.fullmatch(name)) and DECIMAL.fullmatch(frame)
+            and 0 <= float(frame) <= 10000 and (name != b"-" or float(frame) == 0))
+
+
 def gear(fields):
     """WPN <slot> - | WPN <slot> <Weapon_ name> <3x4 pose in the sender's Link frame, within GEAR_REACH m>"""
     if len(fields) not in (2, 14) or fields[0] not in [str(i).encode() for i in range(GEAR_SLOTS)]:
@@ -64,17 +69,19 @@ async def read_fields(reader):
 
 async def serve(host, port, password):
     online = set()
+    action_clients = set()
     connections = 0
     ids = count(1)
 
-    def broadcast(source, line):
+    def broadcast(source, line, action=None):
         for target in online - {source}:
             if target.is_closing():
                 continue
-            if target.transport.get_write_buffer_size() + len(line) > MAX_PENDING:
+            payload = action if action is not None and target in action_clients else line
+            if target.transport.get_write_buffer_size() + len(payload) > MAX_PENDING:
                 target.transport.abort()
             else:
-                target.write(line)
+                target.write(payload)
 
     async def handle(reader, writer):
         nonlocal connections
@@ -112,6 +119,20 @@ async def serve(host, port, password):
                 last = t
                 if tokens < 0:
                     return
+                if fields == [b"CAP", b"ACT"]:
+                    action_clients.add(writer)
+                    writer.write(b"CAP ACT\n")
+                    continue
+                if fields[:1] == [b"ACT"]:
+                    if writer not in action_clients or len(fields) != 20 or not matrix(fields[1:14]) or not all(
+                            clip_pair(*fields[i:i + 2]) for i in (14, 16, 18)):
+                        continue
+                    action = b" ".join((b"ACT", pid, *fields[1:])) + b"\n"
+                    stop = 14 if fields[14] == b"-" else 16
+                    legacy = b" ".join((b"MTX", pid, *fields[1:stop])) + b"\n"
+                    if len(action) <= MAX_LINE + 1:
+                        broadcast(writer, legacy, action)
+                    continue
                 if not (fields[:1] == [b"MTX"] and matrix(fields[1:]) or fields[:1] == [b"WPN"] and gear(fields[1:])):
                     continue
                 line = b" ".join((fields[0], pid, *fields[1:])) + b"\n"
@@ -127,6 +148,7 @@ async def serve(host, port, password):
             else:
                 writer.close()
             connections -= 1
+            action_clients.discard(writer)
 
     async with await asyncio.start_server(handle, host, port, family=socket.AF_INET, limit=MAX_LINE) as server:
         ip, bound_port = server.sockets[0].getsockname()

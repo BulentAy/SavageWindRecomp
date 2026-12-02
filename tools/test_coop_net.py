@@ -37,6 +37,7 @@ def check_wire(client, env):
                     assert lines.readline() + lines.readline() == auth(challenge)
                     sock.sendall(b"WELCOME\nMT")
                     assert stream.get(timeout=4) == "authenticated"
+                    assert lines.readline() == b"CAP ACT\n"
                     sock.sendall(b"X 7 " + MTX + b"\nMTX 8 " + MTX.replace(b"123.5", b"NaN") +
                                  b"\nMTX 9 " + MTX + b" 104\nMTX 9 " + MTX + b" -7\n" +
                                  b"WPN 9 1 Weapon_Sword_001 " + MTX + b"\nWPN 9 7 -\nWPN 9\nWPN 9 1 Bad! -\n" +
@@ -79,7 +80,7 @@ def main():
                        args=(proc.stdout, stream), daemon=True).start()
             for stream in streams:
                 assert stream.get(timeout=24) == "round=1 exact=100"
-            print("100 exact matrices and a worn sword each way: OK", flush=True)
+            print("100 exact matrices, body/action layers and a worn sword each way: OK", flush=True)
         for stream in streams:
             assert stream.get(timeout=8) == "disconnected"
         with relay(port):

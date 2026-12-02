@@ -452,7 +452,11 @@ def player_clips(files):
     for _, params in defines[2]:
         entry = {p[0]: p[2] for p in params}
         seq = entry[crc('Name')]
-        if seq not in ('Wait', 'Move', 'Turn', 'Jump', 'Fall', 'Land'):
+        if (seq not in ('Wait', 'Move', 'Turn', 'Jump', 'Fall', 'Land', 'MoveAttention', 'WaitAttention',
+                        'TurnAttention', 'BackJump', 'BackJumpLand', 'Step', 'StepLand')
+                and not seq.startswith(('Cut', 'Guard', 'Bow', 'WeaponEquip', 'ItemEquip'))
+                and seq not in ('MoveUpper', 'WaitUpper', 'MoveAttentionUpper', 'WaitAttentionUpper',
+                                'MoveUnsteadyUpper', 'SquatMoveUpper', 'SquatWaitUpper', 'SquatBowTurn', 'SquatBowWait')):
             continue
         resource = Aamp(files['Actor/AS/%s.bas' % entry[crc('Filename')]])
         elements = next(l for l in resource.root[1] if l[0] == crc('Elements'))

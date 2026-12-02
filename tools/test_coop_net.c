@@ -88,7 +88,12 @@ int main(int argc, char **argv) {
                     assert((int)event.anim == 101 + sample % 11);
                     char clip[64];
                     snprintf(clip, sizeof clip, "CoopClip_Move_%d", sample % 3);
-                    assert(!strcmp(event.clip.name, clip) && event.clip.frame == (float)sample + 0.5f);
+                    assert(!strcmp(event.clips[0].name, clip) && event.clips[0].frame == (float)sample + 0.5f);
+                    if (sample > 1) {
+                        assert(!strcmp(event.clips[1].name, "CoopClip_MoveAttentionUpper_4"));
+                        assert(event.clips[1].frame == (float)sample + 0.25f);
+                        assert(!!event.clips[2].name[0] == !!(sample % 2));
+                    }
                     last = sample;
                     if (++received == goal) {
                         unsigned tx, rx;
@@ -104,9 +109,11 @@ int main(int argc, char **argv) {
             if (tick % 12 == 0 && coop_net_connected()) {
                 float matrix[12];
                 pose(matrix, me, ++seq);
-                CoopClip clip = {.frame = (float)seq + 0.5f};
-                snprintf(clip.name, sizeof clip.name, "CoopClip_Move_%d", seq % 3);
-                assert(coop_net_push(matrix, 101 + seq % 11, &clip));
+                CoopClip clips[COOP_CLIP_LAYERS] = {{.frame = (float)seq + 0.5f},
+                    {.name = "CoopClip_MoveAttentionUpper_4", .frame = (float)seq + 0.25f}};
+                snprintf(clips[0].name, sizeof clips[0].name, "CoopClip_Move_%d", seq % 3);
+                if (seq % 2) clips[2] = (CoopClip){"CoopClip_WeaponEquipOff_3", (float)seq};
+                assert(coop_net_push(matrix, 101 + seq % 11, clips));
             }
             if (round == 2 && received >= goal && seq >= 12) {
                 coop_net_stop();

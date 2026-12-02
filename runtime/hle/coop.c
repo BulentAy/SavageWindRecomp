@@ -366,14 +366,25 @@ static uint64_t as_frame(const AsTable table[3], const AsCell *cell) {
     return (cell->flags & 9) == 9 && cell->frame < table[1].n ? table[1].data + 32 * cell->frame : 0;
 }
 
+static bool mirrored_sequence(const char *seq) {
+    static const char *const names[] = {
+        "Wait", "Move", "Turn", "Jump", "Fall", "Land", "MoveAttention", "WaitAttention", "TurnAttention",
+        "BackJump", "BackJumpLand", "Step", "StepLand", "MoveUpper", "WaitUpper", "MoveAttentionUpper",
+        "WaitAttentionUpper", "MoveUnsteadyUpper", "SquatMoveUpper", "SquatWaitUpper", "SquatBowTurn", "SquatBowWait",
+    };
+    if (!strncmp(seq, "Cut", 3) || !strncmp(seq, "Guard", 5) || !strncmp(seq, "Bow", 3) ||
+        !strncmp(seq, "WeaponEquip", 11) || !strncmp(seq, "ItemEquip", 9)) return true;
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+        if (!strcmp(seq, names[i])) return true;
+    return false;
+}
+
 static CoopClip local_clip(uint64_t link) {
     CoopClip clip = {0};
     if (!anim_bridge) return clip;
     uint64_t track = as_track(read_ptr(link + 0x560));
     char seq[32];
-    if (!as_sequence(track, seq, sizeof seq) ||
-        (strcmp(seq, "Wait") && strcmp(seq, "Move") && strcmp(seq, "Turn") &&
-         strcmp(seq, "Jump") && strcmp(seq, "Fall") && strcmp(seq, "Land"))) return clip;
+    if (!as_sequence(track, seq, sizeof seq) || !mirrored_sequence(seq)) return clip;
     AsTable table[3];
     uint8_t map[512];
     AsCell cells[255];

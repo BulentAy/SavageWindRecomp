@@ -20,18 +20,20 @@ typedef struct {
     float frame;
 } CoopClip;
 
+enum { COOP_CLIP_LAYERS = 3 };
+
 typedef struct {
     enum { COOP_NET_JOIN, COOP_NET_POSE, COOP_NET_LEFT } type;
     uint32_t id;
     uint64_t received_ms; // local monotonic time, not a wire timestamp
     CoopAnim anim;
-    CoopClip clip;
+    CoopClip clips[COOP_CLIP_LAYERS];
     float m[12];         // POSE only, row-major 3x4
 } CoopNetEvent;
 
 // One game-thread caller. These never wait; push drops on overflow. Drain pop
 // to the newest pose, applying JOIN and LEFT in order. JOIN means first valid pose.
-bool coop_net_push(const float m[12], CoopAnim anim, const CoopClip *clip);
+bool coop_net_push(const float m[12], CoopAnim anim, const CoopClip clips[COOP_CLIP_LAYERS]);
 bool coop_net_pop(CoopNetEvent *event);
 // MTX records handed to the socket / valid remote poses queued, since start (diagnostics).
 void coop_net_counts(unsigned *sent, unsigned *received);

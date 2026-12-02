@@ -94,6 +94,23 @@ class RelayTest(unittest.TestCase):
                 a.sendall(b"MTX " + MTX + suffix + b"\n")
                 self.assertEqual(rx.readline(), b"MTX " + aid + b" " + MTX + suffix + b"\n")
 
+    def test_action_frames_keep_body_and_layers_for_capable_peers(self):
+        with relay() as port, peer(port) as (b, rx, _, bnonce), peer(port) as (a, ack, aid, anonce), \
+                peer(port) as (old, legacy, _, ononce):
+            for sock, stream, nonce in ((b, rx, bnonce), (a, ack, anonce), (old, legacy, ononce)):
+                sock.sendall(auth(nonce))
+                self.assertEqual(stream.readline(), b"WELCOME\n")
+            for sock, stream in ((b, rx), (a, ack)):
+                sock.sendall(b"CAP ACT\n")
+                self.assertEqual(stream.readline(), b"CAP ACT\n")
+            body = MTX + b" 103 CoopClip_Move_1 12.5"
+            for invalid in (b" ../Bad 3 - 0", b" Upper NaN - 0", b" - 1 - 0", b" Upper 10001 - 0"):
+                a.sendall(b"ACT " + body + invalid + b"\n")
+            suffix = b" CoopClip_MoveUpper_2 3 CoopClip_WeaponEquipOn_4 12"
+            a.sendall(b"ACT " + body + suffix + b"\n")
+            self.assertEqual(rx.readline(), b"ACT " + aid + b" " + body + suffix + b"\n")
+            self.assertEqual(legacy.readline(), b"MTX " + aid + b" " + body + b"\n")
+
     def test_invalid_matrices_are_not_forwarded(self):
         with relay() as port, peer(port) as (b, rx, _, bnonce), peer(port) as (a, ack, aid, anonce):
             b.sendall(auth(bnonce))

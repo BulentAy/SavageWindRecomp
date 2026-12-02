@@ -86,11 +86,11 @@ void coop_net_counts(unsigned *sent, unsigned *received) {
     *received = atomic_load(&net.received);
 }
 
-bool coop_net_push(const float m[12], CoopAnim anim, const CoopClip *clip) {
+bool coop_net_push(const float m[12], CoopAnim anim, const CoopClip clips[COOP_CLIP_LAYERS]) {
     if (!atomic_load(&net.running) || !room(&net.tx)) return false;
     CoopNetEvent event = {.received_ms = now_ms(), .anim = anim};
     memcpy(event.m, m, sizeof event.m);
-    if (clip) event.clip = *clip;
+    if (clips) memcpy(event.clips, clips, sizeof event.clips);
     enqueue(&net.tx, &event);
     return true;
 }
@@ -150,7 +150,7 @@ static bool valid_pose(const float m[12]) {
 typedef struct {
     enum { CONNECTING, HELLO, WELCOME, ONLINE } phase;
     uint32_t self, peer;
-    bool present;
+    bool present, action;
     uint64_t deadline, last_pose, next_tx, tx_deadline, next_gear;
     unsigned used, sent, pending, gear_turn;
     CoopGear gear_sent[COOP_GEAR_SLOTS];
@@ -276,8 +276,17 @@ static void auth(Session *s, const char *challenge) {
     s->pending = n;
 }
 
+static bool clip_pair(Session *s, CoopClip *clip, const char *name, const char *frame, bool action) {
+    if (!wire_float(s, frame, &clip->frame) || !(clip->frame >= 0 && clip->frame <= 10000)) return false;
+    if (action && !strcmp(name, "-")) return clip->frame == 0;
+    size_t len = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+    if (!len || name[len] || len >= sizeof clip->name) return false;
+    memcpy(clip->name, name, len + 1);
+    return true;
+}
+
 static bool record(Session *s, uint64_t now) {
-    char *f[17], *p = s->line;
+    char *f[21], *p = s->line;
     const char *ws = " \t\v\f\r";
     unsigned n = 0;
     while (*(p += strspn(p, ws))) {
@@ -296,8 +305,16 @@ static bool record(Session *s, uint64_t now) {
     if (s->phase == WELCOME) {
         if (n != 1 || strcmp(f[0], "WELCOME") || s->pending) return false;
         s->phase = ONLINE;
+        memcpy(s->out, "CAP ACT\n", sizeof "CAP ACT\n" - 1);
+        s->sent = 0;
+        s->pending = sizeof "CAP ACT\n" - 1;
+        s->tx_deadline = now + TIMEOUT_MS;
         atomic_store(&net.connected, true);
         fprintf(stderr, "[coop] WELCOME id=%u\n", s->self);
+        return true;
+    }
+    if (n == 2 && !strcmp(f[0], "CAP") && !strcmp(f[1], "ACT")) {
+        s->action = true;
         return true;
     }
     if (n == 2 && !strcmp(f[0], "BYE") && s->peer && id_of(f[1]) == s->peer) {
@@ -308,7 +325,8 @@ static bool record(Session *s, uint64_t now) {
         gear_record(s, f, n);
         return true;
     }
-    if ((n != 14 && n != 15 && n != 17) || strcmp(f[0], "MTX")) return true;
+    bool action = n == 21 && s->action && !strcmp(f[0], "ACT");
+    if (!action && ((n != 14 && n != 15 && n != 17) || strcmp(f[0], "MTX"))) return true;
     uint32_t id = id_of(f[1]);
     // shortcut: one remote at a time, replace with a peer table for multiple actors.
     if (!id || id == s->self || (s->peer && s->peer != id)) return true;
@@ -332,20 +350,8 @@ static bool record(Session *s, uint64_t now) {
         if (*end || end == num || !(fabs(v) <= (i % 4 == 3 ? 100000.0 : 1.1))) return true;
         event.m[i] = (float)v;
     }
-    if (n == 17) {
-        const char *name = f[15], *frame = f[16];
-        size_t len = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
-        if (!len || name[len] || len >= sizeof event.clip.name || frame[strspn(frame, "0123456789.eE+-")]) return true;
-        char *end;
-#ifdef _WIN32
-        double v = _strtod_l(frame, &end, s->numeric);
-#else
-        double v = strtod(frame, &end);
-#endif
-        if (*end || end == frame || !(v >= 0 && v <= 10000)) return true;
-        memcpy(event.clip.name, name, len + 1);
-        event.clip.frame = (float)v;
-    }
+    for (unsigned layer = 0; layer < (action ? COOP_CLIP_LAYERS : n == 17 ? 1 : 0); layer++)
+        if (!clip_pair(s, &event.clips[layer], f[15 + 2 * layer], f[16 + 2 * layer], action)) return true;
     if (!valid_pose(event.m)) return true;
     s->last_pose = now;
     // Reserve one slot for LEFT even when the consumer stops draining poses.
@@ -428,20 +434,25 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
 #endif
 #undef POSE_ARGS
         if (len <= 0 || len >= LINE_MAX_BYTES) return false;
-        if (local->clip.name[0]) {
+        unsigned layers = s->action ? COOP_CLIP_LAYERS : local->clips[0].name[0] ? 1 : 0;
+        for (unsigned i = 0; i < layers; i++) {
+            const CoopClip *clip = &local->clips[i];
+            const char *name = clip->name[0] ? clip->name : "-";
+            double phase = clip->name[0] ? clip->frame : 0;
 #ifdef _WIN32
-            int n = _snprintf_l(s->out + len, sizeof s->out - len, " %s %.9g", s->numeric,
-                                local->clip.name, local->clip.frame);
+            int n = _snprintf_l(s->out + len, sizeof s->out - len, " %s %.9g", s->numeric, name, phase);
 #else
-            int n = snprintf(s->out + len, sizeof s->out - len, " %s %.9g", local->clip.name, local->clip.frame);
+            int n = snprintf(s->out + len, sizeof s->out - len, " %s %.9g", name, phase);
 #endif
-            if (n <= 0 || n > LINE_MAX_BYTES - len) return false;
+            if (n <= 0 || n > LINE_MAX_BYTES - 12 - len) return false;
             len += n;
         }
+        if (s->action) memcpy(s->out, "ACT", 3);
         s->out[len++] = '\n';
         s->sent = 0;
         s->pending = (unsigned)len;
-        s->next_tx = now + (local->clip.name[0] ? POSE_MS / 2 : POSE_MS);
+        s->next_tx = now + (local->clips[0].name[0] || local->clips[1].name[0] || local->clips[2].name[0]
+                            ? POSE_MS / 2 : POSE_MS);
         atomic_fetch_add(&net.sent, 1);
         s->tx_deadline = now + TIMEOUT_MS;
         local->received_ms = 0;

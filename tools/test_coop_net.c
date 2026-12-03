@@ -97,7 +97,7 @@ int main(int argc, char **argv) {
                     if (sample > 1) {
                         assert(event.has_gear && !event.gear[0].name[0] && !event.gear[2].name[0]);
                         assert(event.gear[3].m[3] == (float)(sample % 20) / 16.0f);
-                        assert(event.gear[3].bone == 34 && event.gear[3].grip[3] == event.gear[3].m[3]);
+                        assert(event.gear[3].bone == 50 && event.gear[3].grip[3] == event.gear[3].m[3]);
                     }
                     last = sample;
                     if (++received == goal) {
@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
                 for (int s = 3; s < COOP_GEAR_SLOTS; s++) {
                     worn[s] = sword(me);
                     worn[s].m[3] = (float)(seq % 20) / 16.0f;
-                    worn[s].bone = 34;
+                    worn[s].bone = 50;
                     memcpy(worn[s].grip, worn[s].m, sizeof worn[s].grip);
                 }
                 coop_net_set_gear(worn);

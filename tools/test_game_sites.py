@@ -199,6 +199,17 @@ def main():
     finally:
         gs.SITES = saved
 
+    # Bone binding for the ghost's weapons: two entries, both or none.
+    bind = {'coop_bind_init': BASE + 0x500, 'coop_link_acquire': BASE + 0x900}
+    try:
+        gs.SITES = [s for s in saved if s.name in bind]
+        check(gs.resolve(b, bind) == bind, 'co-op bind: checked entries')
+        check(gs.resolve(b, {'coop_bind_init': bind['coop_bind_init']}) == {}, 'co-op bind: no lone entry')
+        check(gs.resolve(b, dict(bind, coop_link_acquire=BASE + 0x904)) == {}, 'co-op bind: interior address')
+        check(gs.resolve(b) == {}, 'co-op bind: unknown build has none')
+    finally:
+        gs.SITES = saved
+
     # ---- versions
     check(gs.supported_version('cd57b23fa4bbad65' + '0' * 48).name == '1.9.0', '1.9.0 by build id')
     check(gs.supported_version('de0b6ac4efc1dda7f80f6d7598ec7a7d' + '0' * 32) is None, '1.8.2 is no longer known')

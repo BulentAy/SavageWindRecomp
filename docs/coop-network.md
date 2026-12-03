@@ -24,8 +24,9 @@ The worker authenticates with `HELLO`/`VER`/`AUTH`/`WELCOME`. If the relay
 acknowledges `CAP ACT`, it sends `ACT` snapshots at up to 20 Hz. Each contains
 the player matrix, coarse locomotion state, body/upper/equip clip keys and
 frames, and six gear slots. Each gear slot is `-` or a weapon name and
-actor-relative matrix, optionally followed by a grip joint (`B10`, `B34`,
-`B92`, `B104`) and a joint-relative matrix. The relay adds the peer ID.
+actor-relative matrix, optionally followed by a grip joint (`B26`, `B50`,
+`B92`, `B104`: Weapon_L/R, Pod_A/B) and the game's bind offset from that
+joint. The relay adds the peer ID.
 Peers without the capability still receive `MTX` and separate `WPN` records.
 
 On BOTW 1.9.0 the ghost and its worn pieces seek the strongest skeletal clip
@@ -36,9 +37,13 @@ cosmetic bowstring/arrow behavior are not mirrored; climb, swim and glide use
 representative clips. The worker never reads guest memory.
 
 Weapon copies follow the real grip or stowed pose: the game thread reads
-Link's weapon attach data, measures the attached item against the rendered
-wrist or back joint, and uses that joint on the ghost when available. Gear
-falls back to the buffered actor-relative matrix when the joint is unavailable.
+the joint and offset of Link's own weapon bind (ModelBindInfo) and gives each
+copy the same bind to the ghost's joint, so the game places it in the pass
+that places Link's weapons, from the same frame's skeleton. Without the bind
+sites the copy is written at the ghost's joint each update (one frame late);
+without a joint it falls back to the buffered actor-relative matrix. Every
+60 updates with a held item log `[coop] GRIP`: copy vs joint x offset, copy vs wrist, and
+the same wrist distance for the local Link (max/mean/count, metres).
 The worn sword, shield and bow are identified by ownership, not by proximity.
 Accessories without a weapon owner (sheath and quiver) use nearby model binds.
 

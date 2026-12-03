@@ -64,6 +64,7 @@ OPT_TWO_SITES = ('opt_two_redraw', 'opt_two_select', 'opt_two_state', 'opt_two_d
 COOP_SITES = ('coop_actor_creator', 'coop_heap_mgr', 'coop_get_heap', 'coop_request_actor', 'coop_release_wake',
               'coop_delete_actor')
 COOP_ANIM_SITES = ('coop_play_as', 'coop_string_vtable_slot')
+COOP_BIND_SITES = ('coop_bind_init', 'coop_link_acquire')  # ModelBindInfo ctor, ActorLinkConstDataAccess::acquire
 
 SITES = [
     # Local co-op sites use version-pinned structural patterns, not copied guest opcodes.
@@ -75,6 +76,8 @@ SITES = [
     Site('coop_delete_actor', 'entry', '', 0),
     Site('coop_play_as', 'entry', '', 0),
     Site('coop_string_vtable_slot', 'data_slot', '', 0),
+    Site('coop_bind_init', 'entry', '', 0),
+    Site('coop_link_acquire', 'entry', '', 0),
     # Experimental dual binding cells. Every pattern must match; no KNOWN fallback.
     Site('opt_two_redraw', 'code', 'd10103ff a9017bfd a90257f6 a9034ff4 910043fd 90000009/9f00001f 91000129/ffc003ff b9405008', 0),
     Site('opt_two_select', 'code', 'b976b008 7100051f 5400000b/ff00001f a9be7bfd a9014ff4 910003fd 9000000b/9f00001f 9100016b/ffc003ff', 0),
@@ -490,6 +493,7 @@ OPTIONAL_GROUPS = [
     OPT_TWO_SITES,
     COOP_SITES,
     COOP_ANIM_SITES,
+    COOP_BIND_SITES,
     ('lookat_update',),  # (the free camera: without it Home does nothing)
     ('gyro_scene_actor',),
     ('surf_contact', 'surf_boost_remove', 'surf_jump_request'),
@@ -539,6 +543,8 @@ KNOWN = {
         'coop_delete_actor': 0x7001514bac,
         'coop_play_as': 0x700149f24c,
         'coop_string_vtable_slot': 0x7001d66260,
+        'coop_bind_init': 0x7001096f68,
+        'coop_link_acquire': 0x7001517e60,
         'ui_layout_draw': 0x70013ee084,
         'ui_layout_native': 0x7000f6f690,
         'ui_layout_pane': 0x7000027d30,
@@ -1011,7 +1017,7 @@ def resolve(main, known=None, log=None):
     out, problems = {}, []
     for s in SITES:
         k = (known or {}).get(s.name)
-        if s.name in COOP_SITES + COOP_ANIM_SITES:
+        if s.name in COOP_SITES + COOP_ANIM_SITES + COOP_BIND_SITES:
             if k is not None and main.matches_abi(s.kind, k):
                 out[s.name] = k
             continue  # never fall back or infer the actor ABI on an unverified build

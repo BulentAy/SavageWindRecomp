@@ -109,7 +109,7 @@ class RelayTest(unittest.TestCase):
             suffix = b" CoopClip_MoveUpper_2 3 CoopClip_WeaponEquipOn_4 12"
             near = b"1 0 0 0.3 0 1 0 0.8 0 0 1 -0.2"
             a.sendall(b"ACT " + body + suffix + b" Weapon_Sword_001 " + MTX + b" - - - - -\n")
-            suffix += b" Weapon_Sword_001 " + near + b" B34 " + near + b" - - - - -"
+            suffix += b" Weapon_Sword_001 " + near + b" B50 " + near + b" - - - - -"
             a.sendall(b"ACT " + body + suffix + b"\n")
             self.assertEqual(rx.readline(), b"ACT " + aid + b" " + body + suffix + b"\n")
             self.assertEqual(legacy.readline(), b"MTX " + aid + b" " + body + b"\n")

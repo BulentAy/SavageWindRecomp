@@ -184,7 +184,7 @@ static bool gear_name(const char *name) {
            strspn(name + 7, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == n - 7;
 }
 
-static bool gear_bone(unsigned bone) { return bone == 10 || bone == 34 || bone == 92 || bone == 104; }
+static bool gear_bone(unsigned bone) { return bone == 26 || bone == 50 || bone == 92 || bone == 104; }
 
 static bool gear_pose(const float m[12]) {
     return valid_pose(m) && fabsf(m[3]) <= COOP_GEAR_REACH && fabsf(m[7]) <= COOP_GEAR_REACH &&

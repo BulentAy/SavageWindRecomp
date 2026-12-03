@@ -69,7 +69,7 @@ def action_gear(fields):
         if not gear([str(slot).encode(), *fields[:size]]):
             return False
         fields = fields[size:]
-        if size == 13 and fields and fields[0] in (b"B10", b"B34", b"B92", b"B104"):
+        if size == 13 and fields and fields[0] in (b"B26", b"B50", b"B92", b"B104"):
             if not gear([str(slot).encode(), b"Weapon_Grip", *fields[1:13]]):
                 return False
             fields = fields[13:]

@@ -43,6 +43,7 @@
     X(coop_play_as)          /* animation sequence entry */ \
     X(coop_string_vtable_slot) /* relocated sead::SafeString vtable */ \
     X(coop_bind_init)        /* ModelBindInfo constructor */ \
+    X(coop_bind_calc)        /* ModelBindInfo::calc (patched: runtime/hle/coop.c rt_coop_bind_calc) */ \
     X(coop_link_acquire)     /* ActorLinkConstDataAccess::acquire */ \
     X(ui_control_layer)       /* a UI screen's input layer (runtime/menu_wrap.c) */ \
     X(pouch_lock)             /* native recursive inventory mutex */ \

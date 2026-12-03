@@ -200,7 +200,7 @@ def main():
         gs.SITES = saved
 
     # Bone binding for the ghost's weapons: two entries, both or none.
-    bind = {'coop_bind_init': BASE + 0x500, 'coop_link_acquire': BASE + 0x900}
+    bind = {'coop_bind_init': BASE + 0x500, 'coop_bind_calc': BASE + 0x800, 'coop_link_acquire': BASE + 0x900}
     try:
         gs.SITES = [s for s in saved if s.name in bind]
         check(gs.resolve(b, bind) == bind, 'co-op bind: checked entries')

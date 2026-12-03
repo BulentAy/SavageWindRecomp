@@ -419,6 +419,15 @@ def _frame_wait(gen, a):
             f'  /* {a:#x}: stp x29, x30, [sp, #-0x30]! (frame wait) */')
 
 
+# The game's bone-bind pass (ModelBindInfo::calc, x0 = info, x1 = the bound actor) runs after the frame's skeletons
+# are posed; the ghost's weapon copies are placed from there (runtime/hle/coop.c).
+def _coop_bind_calc(gen, a):
+    assert _word(gen, a) == 0xd10183ff, hex(_word(gen, a))  # sub sp, sp, #0x60
+    return ('{ extern int g_coop_local; extern void rt_coop_bind_calc(Cpu *); '
+            'if (g_coop_local == 2) rt_coop_bind_calc(c); c->sp -= 0x60; }'
+            f'  /* {a:#x}: sub sp, sp, #0x60 (ModelBindInfo::calc) */')
+
+
 def _coop_play_as(gen, a):
     # The AS entry is a thunk to the next instruction; the generated fallthrough keeps that tail call.
     assert _word(gen, a) == 0x14000001  # b .+4
@@ -1251,6 +1260,7 @@ PATCHES = {
     'yaz0_stream_ret': _yaz0_stream_ret,
     'vfr_ratio': _vfr_ratio,
     'coop_play_as': _coop_play_as,
+    'coop_bind_calc': _coop_bind_calc,
     'gui_speed': _gui_speed,
     'quick_menu_capture_alpha': _quick_menu_capture_alpha,
     'arrow_fall_gravity': _arrow_gravity,

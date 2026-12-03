@@ -94,14 +94,14 @@ static struct {
     float logged[COOP_GEAR_SLOTS][3];  // relative position last logged (a move of 30 cm is logged: drawn/sheathed)
 } worn;
 static struct {
-    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; unsigned bone; bool off; } slot[COOP_GEAR_SLOTS];
+    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; unsigned bone, strays; bool off, nobind; float put[12]; } slot[COOP_GEAR_SLOTS];
     unsigned pending;  // 1 + the slot whose creation is pending, 0 none
     uint64_t deadline;
 } carried;
 // Grip check (hand-held gear), logged every GRIP_EVERY updates: weapon origin vs the ghost's bind joint x grip
 // (0 when the game placed it on the joint this frame) and vs its wrist; the same wrist distance for our own Link.
 enum { GRIP_EVERY = 60 };
-enum { GS_JOINT, GS_HAND, GS_TX_HAND, GS_KINDS };
+enum { GS_JOINT, GS_HAND, GS_TX_HAND, GS_BACK, GS_KINDS };
 static uint64_t bind_info[COOP_GEAR_SLOTS];  // guest ModelBindInfo per slot (allocated once, never freed)
 static struct { float max[GS_KINDS], sum[GS_KINDS]; unsigned n[GS_KINDS]; } grip_stats;
 static void grip_stat(int k, float v) {
@@ -646,6 +646,13 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
                 // The game's own grip: the weapon rides this joint at this offset (no timing in it).
                 memcpy(seen[n].g.grip, offset, sizeof offset);
                 seen[n].g.bone = grip_bones[j].index;
+                static bool told;
+                uint32_t f518 = 0, f520 = 0;
+                if (!told && grip_bones[j].wrist && control_mem_peek(a + 0x518, &f518, 4) && control_mem_peek(a + 0x520, &f520, 4)) {
+                    told = true;
+                    LOG("[coop] BIND DIAG own %s +518=%#x +520=%#x +578=%#llx off=(%.3f,%.3f,%.3f)\n", name, f518, f520,
+                        (unsigned long long)read_ptr(a + 0x578), offset[3], offset[7], offset[11]);
+                }
                 float b[12];
                 if (bone_pose(c, link, grip_bones[j].wrist, b))
                     grip_stat(GS_TX_HAND, distance((float[]){b[3], b[7], b[11]}, (float[]){w[3], w[7], w[11]}));
@@ -715,7 +722,7 @@ static void unbind_gear(uint64_t actor, int s) {
 
 static bool bind_gear(Cpu *c, uint64_t actor, int s, unsigned bone, const float grip[12]) {
     uint32_t flags;
-    if (!g_site.coop_bind_init || !g_site.coop_link_acquire || !control_mem_peek(actor + 0x520, &flags, sizeof flags) ||
+    if (getenv("SAVAGEWIND_COOP_NO_BIND") || !g_site.coop_bind_init || !g_site.coop_bind_calc || !g_site.coop_link_acquire || !control_mem_peek(actor + 0x520, &flags, sizeof flags) ||
         (flags & 0x20)) return false;
     if (!bind_info[s]) bind_info[s] = (uintptr_t)hle_alloc(0xc0);  // 0xa0 info + the bone name
     uint64_t info = bind_info[s], ignored;
@@ -735,6 +742,17 @@ static bool bind_gear(Cpu *c, uint64_t actor, int s, unsigned bone, const float 
         control_mem_poke(info + 0x28, &name, sizeof name);
         control_mem_poke(info + 0x60, index, sizeof index);  // known joint: skip the by-name lookup
         control_mem_poke(actor + 0x4d0, &info, sizeof info);
+        uint8_t state = 0, flag = 0;
+        uint32_t f518 = 0, g518 = 0;
+        uint64_t vt = read_ptr(info), fn = 0, r = 0;
+        float before[12], after[12];
+        control_mem_peek(ghost.actor + 0x64, &state, 1), control_mem_peek(ghost.actor + 0x685, &flag, 1);
+        control_mem_peek(ghost.actor + 0x518, &g518, 4), control_mem_peek(actor + 0x518, &f518, 4);
+        bool ok = vt && control_mem_peek(vt + 0x20, &fn, 8) && pose(actor, before) &&
+                  call(c, NULL, fn, (uint64_t[]){info, actor}, 2, &r) && pose(actor, after);
+        LOG("[coop] BIND DIAG slot=%d ghost+64=%u +685=%#x +518=%#x copy+518=%#x +520=%#x +578=%#llx calc=%d r=%llu moved=%.3f\n",
+            s, state, flag, g518, f518, flags, (unsigned long long)read_ptr(actor + 0x578), ok, (unsigned long long)r,
+            ok ? distance((float[]){before[3], before[7], before[11]}, (float[]){after[3], after[7], after[11]}) : -1.f);
     }
     return control_mem_poke(info + 0x68, grip, 12 * sizeof *grip);
 }
@@ -769,21 +787,35 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             LOG("[coop] GEAR RX peer=%u slot=%d %s -> %s\n", ghost.peer, s, sl->name[0] ? sl->name : "-",
                 in[s].name[0] ? in[s].name : "-");
             sl->actor = 0;
-            sl->bone = 0;
-            sl->off = false;
+            sl->bone = sl->strays = 0;
+            sl->off = sl->nobind = false;
             memcpy(sl->name, in[s].name, sizeof sl->name);
         }
         if (sl->actor && frame > sl->woke) {
             float at[12], bone[12], wrist[12], put[12];
             const unsigned want = in[s].bone;
             const bool joint = want && bone_pose(c, ghost.actor, want, bone);
-            if (joint && bound_to(sl->actor, s) && pose(sl->actor, put)) {  // where the game put it last frame
+            if (pose(sl->actor, put) && sl->bone && !bound_to(sl->actor, s))  // did anything move what we wrote?
+                grip_stat(GS_BACK, distance((float[]){sl->put[3], sl->put[7], sl->put[11]}, (float[]){put[3], put[7], put[11]}));
+            if (joint && sl->bone && pose(sl->actor, put)) {  // where it was rendered from, vs the joint now
                 compose(bone, in[s].grip, at);
-                grip_stat(GS_JOINT, distance((float[]){at[3], at[7], at[11]}, (float[]){put[3], put[7], put[11]}));
+                const float off = distance((float[]){at[3], at[7], at[11]}, (float[]){put[3], put[7], put[11]});
+                grip_stat(GS_JOINT, off);
+                float again[12];
+                if (off > 0.3f && bone_pose(c, ghost.actor, want, again))
+                    LOG("[coop] GRIP JUMP t=%.1f update=%llu slot=%d d=%.3f reread=%.3f bone=(%.2f,%.2f,%.2f) ghost=(%.2f,%.2f,%.2f) clip=%s/%.1f\n",
+                        now_ms(), (unsigned long long)frame, s, off,
+                        distance((float[]){bone[3], bone[7], bone[11]}, (float[]){again[3], again[7], again[11]}),
+                        bone[3], bone[7], bone[11], g[3], g[7], g[11], ghost.playing[1], 0.f);
+                sl->strays = bound_to(sl->actor, s) && off > 0.15f ? sl->strays + 1 : 0;
+                if (sl->strays == 30) {
+                    LOG("[coop] GEAR BIND IGNORED slot=%d %s: the game does not place the copy\n", s, sl->name);
+                    sl->nobind = true;
+                }
                 if (wrist_of(want) && bone_pose(c, ghost.actor, wrist_of(want), wrist))
                     grip_stat(GS_HAND, distance((float[]){wrist[3], wrist[7], wrist[11]}, (float[]){put[3], put[7], put[11]}));
             }
-            const bool engine = want && bind_gear(c, sl->actor, s, want, in[s].grip);
+            const bool engine = want && !sl->nobind && bind_gear(c, sl->actor, s, want, in[s].grip);
             const unsigned bound = engine ? want + 1000 : joint ? want : 0;  // (+1000: the game binds it)
             if (bound != sl->bone) {
                 LOG("[coop] GEAR GRIP slot=%d %s bone=%u%s\n", s, sl->name, want, engine ? " engine" : bound ? "" : " off");
@@ -794,6 +826,7 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             if (joint) compose(bone, in[s].grip, at);
             else compose(g, in[s].m, at);
             control_mem_poke(sl->actor + 0x398, at, sizeof at);
+            memcpy(sl->put, at, sizeof at);
         } else if (!sl->actor && sl->name[0] && !sl->off && request_slot < 0) request_slot = s;
     }
     uint64_t mgr = read_ptr(g_site.coop_heap_mgr);
@@ -1017,7 +1050,7 @@ static void net_update(Cpu *c) {
         carry_gear(c, creator, frame, link, want, remote.gear);
     }
     if (ghost.updates % GRIP_EVERY == 0 && (grip_stats.n[GS_JOINT] || grip_stats.n[GS_TX_HAND])) {
-        static const char *const kind[GS_KINDS] = {"joint", "hand", "tx_hand"};
+        static const char *const kind[GS_KINDS] = {"joint", "hand", "tx_hand", "back"};
         char line[256];
         int len = 0;
         for (int k = 0; k < GS_KINDS; k++)
@@ -1041,12 +1074,32 @@ static void net_update(Cpu *c) {
     }
 }
 
+// The frame's VFR update moves between guest threads; the bind pass runs on job threads: one of them at a time.
+static int busy;
+
+// Patched into ModelBindInfo::calc: the first bind of the frame also places the ghost's bound weapon copies, which
+// the game itself does not bind (they are not in its pass), from the skeletons of this frame.
+void rt_coop_bind_calc(Cpu *c) {
+    static uint64_t done;
+    uint64_t frame = framepace_game_frame();
+    if (__atomic_load_n(&done, __ATOMIC_RELAXED) == frame || local.calling || ghost.state != GHOST_ALIVE) return;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
+    if (done != frame && !local.calling) {
+        __atomic_store_n(&done, frame, __ATOMIC_RELAXED);
+        for (int s = 0; s < COOP_GEAR_SLOTS; s++) {
+            uint64_t a = carried.slot[s].actor, ignored;
+            if (a && bound_to(a, s) && !call(c, NULL, g_site.coop_bind_calc, (uint64_t[]){bind_info[s], a}, 2, &ignored))
+                break;
+        }
+    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+
 void rt_coop_update(Cpu *c) {
     uint32_t thread = kernel_current_thread_handle();
     if (!thread) return;
     if (g_coop_local == 2) {
         // The frame's VFR update moves between guest threads (measured: 3 of them): once per update, never nested.
-        static int busy;
         static uint64_t last;
         uint64_t frame = framepace_game_frame();
         if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;

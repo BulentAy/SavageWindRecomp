@@ -64,7 +64,7 @@ OPT_TWO_SITES = ('opt_two_redraw', 'opt_two_select', 'opt_two_state', 'opt_two_d
 COOP_SITES = ('coop_actor_creator', 'coop_heap_mgr', 'coop_get_heap', 'coop_request_actor', 'coop_release_wake',
               'coop_delete_actor')
 COOP_ANIM_SITES = ('coop_play_as', 'coop_string_vtable_slot')
-COOP_BIND_SITES = ('coop_bind_init', 'coop_link_acquire')  # ModelBindInfo ctor, ActorLinkConstDataAccess::acquire
+COOP_BIND_SITES = ('coop_bind_init', 'coop_bind_calc', 'coop_link_acquire')  # ModelBindInfo ctor/calc, ActorLink acquire
 
 SITES = [
     # Local co-op sites use version-pinned structural patterns, not copied guest opcodes.
@@ -77,6 +77,7 @@ SITES = [
     Site('coop_play_as', 'entry', '', 0),
     Site('coop_string_vtable_slot', 'data_slot', '', 0),
     Site('coop_bind_init', 'entry', '', 0),
+    Site('coop_bind_calc', 'entry', '', 0),
     Site('coop_link_acquire', 'entry', '', 0),
     # Experimental dual binding cells. Every pattern must match; no KNOWN fallback.
     Site('opt_two_redraw', 'code', 'd10103ff a9017bfd a90257f6 a9034ff4 910043fd 90000009/9f00001f 91000129/ffc003ff b9405008', 0),
@@ -544,6 +545,7 @@ KNOWN = {
         'coop_play_as': 0x700149f24c,
         'coop_string_vtable_slot': 0x7001d66260,
         'coop_bind_init': 0x7001096f68,
+        'coop_bind_calc': 0x7001097300,
         'coop_link_acquire': 0x7001517e60,
         'ui_layout_draw': 0x70013ee084,
         'ui_layout_native': 0x7000f6f690,

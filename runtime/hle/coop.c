@@ -75,7 +75,7 @@ static struct {
     struct { double ms; CoopNetEvent sample; } ring[SAMPLES];  // oldest first
     enum Ghost state;
     char playing[COOP_CLIP_LAYERS][64];
-    bool gone, wrote;
+    bool gone, recycle, wrote;
     uint64_t link, creator, actor, deadline;
     struct { uint64_t actor; char playing[COOP_CLIP_LAYERS][64]; bool off; } piece[PIECES];
     unsigned pending;  // 1 + the piece whose creation is pending, 0 none
@@ -484,7 +484,7 @@ static void forget_ghost(const char *why) {
     if (ghost.state != GHOST_NONE) LOG("[coop] LOST %s state=%d\n", why, ghost.state);
     ghost.state = GHOST_NONE;  // (a pending handle's scratch is abandoned, never reused)
     ghost.actor = ghost.creator = 0;
-    ghost.wrote = false;
+    ghost.recycle = ghost.wrote = false;
     memset(ghost.playing, 0, sizeof ghost.playing);
     memset(ghost.piece, 0, sizeof ghost.piece);
     ghost.pending = 0;
@@ -741,7 +741,7 @@ static void drain(void) {
     double now = now_ms();
     while (coop_net_pop(&e)) {
         if (e.type == COOP_NET_LEFT) {
-            if (e.id == ghost.peer) ghost.gone = true;
+            if (e.id == ghost.peer) { ghost.gone = true; ghost.recycle = true; }
             LOG("[coop] RX LEFT id=%u\n", e.id);
             continue;
         }
@@ -831,6 +831,7 @@ static void net_update(Cpu *c) {
     uint64_t link = player();
     float m[12];
     if (!actor_calc(link) || !pose(link, m)) return;
+    coop_world_update();
     if (link != ghost.link) { forget_ghost("Link changed"); ghost.link = link; gait.ms = 0; }
     float xyz[3] = {m[3], m[7], m[11]};
     CoopAnim anim = local_anim(link, m);
@@ -876,14 +877,14 @@ static void net_update(Cpu *c) {
             float e = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
             if (e > ghost.err_max) ghost.err_max = e;
         }
-        if (ghost.gone) {
+        if (ghost.gone || ghost.recycle) {
             if (ghost.pending) { spawn_pieces(c, creator, frame, NULL); return; }
             if (gear_wake(c, frame)) return;
             if (!delete_pieces(c) || !delete_gear(c) || !delete_actor(c, ghost.actor)) return;
             LOG("[coop] REMOVE update=%llu peer=%u silent_ms=%.0f\n", (unsigned long long)frame, ghost.peer,
                 now_ms() - ghost.last_ms);
             forget_ghost("removed");
-            ghost.n = 0;
+            if (ghost.gone) ghost.n = 0;
             return;
         }
     }

@@ -14,9 +14,9 @@ MTX = b"1 0 0 123.5 0 1 0 -24 0 0 1 8.25"
 
 
 @contextmanager
-def relay(port=0):
+def relay(port=0, sync_time="1"):
     with subprocess.Popen([sys.executable, "-u", str(RELAY), "--port", str(port)],
-                          env={**os.environ, "COOP_PASSWORD": PASSWORD},
+                          env={**os.environ, "COOP_PASSWORD": PASSWORD, "SAVAGEWIND_COOP_SYNC_TIME": sync_time},
                           stdout=subprocess.PIPE) as proc:
         try:
             assert proc.stdout is not None
@@ -166,6 +166,18 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(rx.readline(), b"WORLD " + lid + b" 35 2 0 300 1\n")
                 late.sendall(b"WORLD 45 1 0 301 0\n")
                 self.assertEqual(rx.readline(), b"WORLD " + lid + b" 45 1 0 301 0\n")
+
+    def test_disabled_world_sync_still_has_a_host(self):
+        with relay(sync_time="0") as port, peer(port) as (sock, lines, pid, nonce):
+            sock.sendall(auth(nonce) + b"CAP WORLD\n")
+            self.assertEqual(lines.readline(), b"WELCOME\n")
+            self.assertEqual(lines.readline(), b"HOST " + pid + b" 0\n")
+            with peer(port) as (other, remote, _, ononce):
+                other.sendall(auth(ononce) + b"CAP WORLD\n")
+                self.assertEqual(remote.readline(), b"WELCOME\n")
+                self.assertEqual(remote.readline(), b"HOST " + pid + b" 0\n")
+                sock.sendall(b"WORLD 50 2 0 300 0\nMTX " + MTX + b"\n")
+                self.assertEqual(remote.readline(), b"MTX " + pid + b" " + MTX + b"\n")
 
     def test_disconnects_on_oversize_unterminated_line(self):
         with relay() as port, peer(port) as (sock, lines, _, nonce):

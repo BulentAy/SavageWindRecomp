@@ -1,4 +1,4 @@
-# Co-op v5 pose transport (development)
+# Co-op relay (development)
 
 The runtime transport is off unless `SAVAGEWIND_COOP_ENDPOINT` is set. With it,
 each game update (the VFR hook in `runtime/hle/coop.c`) hands Link's 3x4 matrix
@@ -16,13 +16,34 @@ remote positions, the placed pose and the next-update readback error.
   `127.0.0.1:47800`; use `--host` to select a private LAN/VPN interface.
 - Set `SAVAGEWIND_COOP_ENDPOINT=127.0.0.1:47800` (or the relay's numeric IPv4
   address and port) and `SAVAGEWIND_COOP_PASSWORD` to the matching password.
-- Use a high-entropy session password and a trusted LAN/private VPN. v5 does
-  not encrypt traffic or authenticate the server; captured challenges and
+- Use a high-entropy session password and a trusted LAN/private VPN. The relay
+  does not encrypt traffic or authenticate the server; captured challenges and
   digests permit offline guessing. Do not publish or port-forward the relay.
 
-The worker authenticates with `HELLO`/`VER`/`AUTH`/`WELCOME`. If the relay
-acknowledges `CAP ACT`, it sends `ACT` snapshots at up to 20 Hz. Each contains
-the player matrix, coarse locomotion state, body/upper/equip clip keys and
+`HELLO` and `VER` check transport version **6**, the main NSO build prefix
+(BOTW 1.9.0), and co-op feature revision **1** before password authentication.
+Older v5 clients/relays are refused rather than appearing to sync partially.
+An incompatible version or rejected password is logged and stops retries.
+Transport loss or a silent relay triggers automatic re-authentication with
+250 ms–4 s retry backoff. A reconnect gets a new player ID; it does not reclaim
+host status or keep the old ghost.
+
+The relay elects the oldest authenticated connection and sends `HOST <id> <0|1>`
+to world-capable clients. When the host leaves, the next connected client takes
+its place; the room does not close. The relay holds the last world sample in
+memory (even while empty) to seed the next host. Relay restart clears it.
+Set `SAVAGEWIND_COOP_SYNC_TIME=0` on the **relay** before starting it to turn
+clock, weather and blood-moon sync off for the whole room (default `1`).
+
+Only the host can publish `WORLD <time> <weather> <climate> <moon-timer> <moon>`.
+Followers correct clock drift over one world-time unit (four in-game minutes)
+and match weather only in the same known climate. The blood-moon timer and
+scheduled flag follow the host; the game still runs its own event and respawn.
+Sync is applied in the open world, not during loading, pause or cutscenes.
+No saves are exchanged, and the existing one-remote-ghost limit is unchanged.
+
+If the relay acknowledges `CAP ACT`, the worker sends `ACT` snapshots at up
+to 20 Hz. Each contains the player matrix, coarse locomotion state, body/upper/equip clip keys and
 frames, and six gear slots. Each gear slot is `-` or a weapon name and
 actor-relative matrix, optionally followed by a grip joint (`B10`, `B34`,
 `B92`, `B104`) and a joint-relative matrix. The relay adds the peer ID.
@@ -53,5 +74,6 @@ It starts a loopback relay with a one-time password and both windows; closing
 both windows stops it. Only the focused window takes keyboard or controller
 input: click a window to move its Link, then watch it in the other window.
 
-Run `make test-coop-net` (or `make test-coop-net PY='py -3.12'` with Windows
-UCRT64 and system Python). Tests use synthetic poses and loopback sockets only.
+Run `make test-coop-net test-coop-world` (or add `PY='py -3.12'` with Windows
+UCRT64 and system Python). Tests use synthetic poses, world data and loopback
+sockets only.

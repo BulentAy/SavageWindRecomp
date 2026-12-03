@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <math.h>
+
+#include "../coop_net.h"
 #include "../control_mem.h"
 #include "../game_sites.h"
 #include "../hle.h"
@@ -189,12 +192,7 @@ static uint64_t time_data_site(uint64_t tm) {
 
 // The pending-write buffer uses proxy flags (value at +0x10, primary flag at +8); the current-read buffer uses
 // primary flags (value at +0x18, name hash at +0x1c). Verify each float getter and the primary's WM_Time hash.
-static bool time_flags(float *now, uint64_t flags[2]) {
-    uint64_t tm = (uintptr_t)now - 0xb8, site = time_data_site(tm);
-    uint64_t mgr = site ? read_pointer(site) : 0;
-    uint32_t handle;
-    if (!mgr || !control_mem_peek(tm + 0xd4, &handle, sizeof handle) || handle == UINT32_MAX) return false;
-    handle &= 0xffffff;
+static bool float_flags(uint64_t mgr, uint32_t handle, uint32_t name, uint64_t flags[2]) {
     for (int i = 0; i < 2; i++) {
         uint64_t buffer = read_pointer(read_pointer(mgr + 0xbd8 + 8 * i));
         uint32_t count, hash;
@@ -209,23 +207,107 @@ static bool time_flags(float *now, uint64_t flags[2]) {
             value_offset = 0x10;
             primary = read_pointer(flag + 8);
         } else return false;
-        if (!primary || !control_mem_peek(primary + 0x1c, &hash, sizeof hash) || hash != crc32_of("WM_Time")) return false;
+        if (!primary || !control_mem_peek(primary + 0x1c, &hash, sizeof hash) || hash != name) return false;
         flags[i] = flag + value_offset;
     }
     return true;
 }
 
-static bool write_time(float *now, float tod) {
-    uint64_t flags[2];
-    if (!time_flags(now, flags)) return false;
+static uint64_t time_data_mgr(uint64_t tm) {
+    uint64_t site = time_data_site(tm);
+    return site ? read_pointer(site) : 0;
+}
+
+static bool sync_float(uint64_t tm, uint32_t handle, uint32_t name, uint64_t offset, float value) {
+    uint64_t mgr = time_data_mgr(tm), flags[2];
+    if (!mgr || handle == UINT32_MAX || !float_flags(mgr, handle & 0xffffff, name, flags)) return false;
+    return control_mem_poke(flags[0], &value, 4) && control_mem_poke(flags[1], &value, 4) &&
+           control_mem_poke(tm + offset, &value, 4);
+}
+
+static bool put_time(uint64_t tm, float tod) {
+    uint32_t handle;
     // Updating just the display is lost on the next calc; updating only one buffer is lost on publication.
-    if (!control_mem_poke(flags[0], &tod, sizeof tod) ||
-        !control_mem_poke(flags[1], &tod, sizeof tod)) return false;
+    return control_mem_peek(tm + 0xd4, &handle, 4) && sync_float(tm, handle, crc32_of("WM_Time"), 0xb8, tod);
+}
+
+static bool write_time(float *now, float tod) {
+    if (!put_time((uintptr_t)now - 0xb8, tod)) return false;
     // Before the paraglider, TimeMgr caps its clock at 11:00. Lift only that cached clock gate for this
     // explicit time override, so release can advance from any hour. The quest's game-data flag stays intact.
     uint8_t running = 1;
     if (!control_mem_poke((uintptr_t)now - 0xb8 + 0x14e, &running, sizeof running)) return false;
-    *now = tod;
+    return true;
+}
+
+// Game-data arrays are sorted by hash. Check the primary's name and the pending copy's back pointer before writing.
+static int flag_index(uint64_t param, unsigned array_off, unsigned hash_off, uint32_t name, uint64_t *primary) {
+    uint32_t count;
+    uint64_t array = read_pointer(param + array_off + 8);
+    if (!array || !control_mem_peek(param + array_off, &count, 4) || count > 65536) return -1;
+    for (unsigned lo = 0, hi = count; lo < hi;) {
+        unsigned mid = lo + (hi - lo) / 2;
+        uint64_t p = read_pointer(array + 8 * mid);
+        uint32_t hash;
+        if (!p || !control_mem_peek(p + hash_off, &hash, 4)) return -1;
+        if (hash == name) { *primary = p; return (int)mid; }
+        if (hash < name) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
+// 1.9.0 TimeMgr/TriggerParam layout (reference NOTES §§5.21, 5.46). Only world flags, never progression flags.
+bool coop_world_clock(uint64_t tm, const CoopWorld *target, CoopWorld *local, bool seed) {
+    if (!control_mem_peek(tm + 0xb8, &local->time, 4) || !(local->time >= 0 && local->time < 360)) return false;
+    uint64_t mgr = time_data_mgr(tm);
+    if (!mgr) return !seed;
+    uint64_t current = read_pointer(read_pointer(mgr + 0xbe0)), pending = read_pointer(read_pointer(mgr + 0xbd8));
+    if (!current || !pending) return !seed;
+    uint64_t flag;
+    uint32_t moon_hash = crc32_of("WM_BloodyDay");
+    int index = flag_index(current, 8, 0xc, moon_hash, &flag);
+    uint8_t raw;
+    if (index >= 0 && control_mem_peek(flag + 0xb, &raw, 1)) {
+        local->moon = raw & 1;
+        if (target && target->moon >= 0 && local->moon != target->moon) {
+            uint32_t count;
+            uint64_t array = read_pointer(pending + 0x10);
+            uint64_t proxy = array && control_mem_peek(pending + 8, &count, 4) && (unsigned)index < count
+                ? read_pointer(array + 8 * index) : 0;
+            uint8_t next;
+            if (proxy && read_pointer(proxy + 8) == flag && control_mem_peek(proxy + 0x10, &next, 1) && next <= 1) {
+                next = (uint8_t)target->moon;
+                raw = (raw & ~1u) | next;
+                if (control_mem_poke(proxy + 0x10, &next, 1) && control_mem_poke(flag + 0xb, &raw, 1)) {
+                    local->moon = next;
+                    LOG("[coop] Blood moon flag -> %d\n", local->moon);
+                }
+            }
+        }
+    }
+    float timer;
+    if (control_mem_peek(tm + 0xc8, &timer, 4) && timer >= 0 && timer <= 100000) {
+        local->moon_timer = timer;
+        if (target && target->moon_timer >= 0 && (seed || fabsf(timer - target->moon_timer) > 2)) {
+            uint32_t hash = crc32_of("WM_BloodyMoonTimer");
+            int i = flag_index(current, 0x28, 0x1c, hash, &flag);
+            if (i >= 0 && sync_float(tm, (uint32_t)i, hash, 0xc8, target->moon_timer)) {
+                local->moon_timer = target->moon_timer;
+                LOG("[coop] Blood moon timer %.2f -> %.2f\n", timer, local->moon_timer);
+            }
+        }
+    }
+    if (target) {
+        float dt = remainderf(target->time - local->time, 360.0f);
+        uint8_t runs;
+        if ((seed || fabsf(dt) > 1.0f) && control_mem_peek(tm + 0x14e, &runs, 1) &&
+            (runs || target->time <= 165.0f) && (seed || fabsf(target->time - local->time) < 359.0f)) {
+            if (!put_time(tm, target->time)) return !seed;
+            LOG("[coop] Time %.2f -> %.2f\n", local->time, target->time);
+            local->time = target->time;
+        }
+    }
     return true;
 }
 

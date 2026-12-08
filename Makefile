@@ -764,10 +764,17 @@ $(B)/test_coop_net: tools/test_coop_net.c runtime/coop_net.c runtime/coop_net.h 
 	$(CC) -O1 -std=gnu11 -Wall -Wextra -Werror $(OSFLAGS) -Iruntime -o $@ $(filter %.c,$^) -lpthread -lm \
 	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
 
-.PHONY: test-coop-net
+$(B)/test_coop_world: tools/test_coop_world.c runtime/hle/coop_world.c runtime/services/test_warp.c runtime/coop_net.h
+	@mkdir -p $(B)
+	$(CC) -O1 -std=gnu11 -Wall -Wextra -Werror -Wno-missing-field-initializers $(OSFLAGS) -Iruntime -o $@ $< -lm
+
+.PHONY: test-coop-net test-coop-world
 test-coop-net: $(B)/test_coop_net
 	$(or $(PY),python3) tools/test_coop_relay.py -v
 	$(or $(PY),python3) tools/test_coop_net.py $<
+
+test-coop-world: $(B)/test_coop_world
+	$<
 
 # the named places behind goto (shrine 5, korok H23, stable wetland ...)
 $(B)/test_places: tools/test_places.c runtime/control_places.c runtime/control_places.h runtime/control_places_data.inc

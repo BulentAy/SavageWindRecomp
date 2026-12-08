@@ -3,4 +3,5 @@
 
 #include <stdbool.h>
 
+void coop_world_update(void);
 void coop_start(bool net);  // net: runtime/coop_net.c started

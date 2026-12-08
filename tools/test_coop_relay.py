@@ -14,9 +14,9 @@ MTX = b"1 0 0 123.5 0 1 0 -24 0 0 1 8.25"
 
 
 @contextmanager
-def relay(port=0):
+def relay(port=0, sync_time="1"):
     with subprocess.Popen([sys.executable, "-u", str(RELAY), "--port", str(port)],
-                          env={**os.environ, "COOP_PASSWORD": PASSWORD},
+                          env={**os.environ, "COOP_PASSWORD": PASSWORD, "SAVAGEWIND_COOP_SYNC_TIME": sync_time},
                           stdout=subprocess.PIPE) as proc:
         try:
             assert proc.stdout is not None
@@ -31,14 +31,15 @@ def relay(port=0):
 @contextmanager
 def peer(port):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as sock, sock.makefile("rb") as lines:
-        hello, pid, version, challenge = lines.readline().split()
-        assert hello == b"HELLO" and int(pid) > 0 and version == b"5" and len(challenge) == 16
+        hello, pid, version, challenge, build, feature = lines.readline().split()
+        assert (build, feature) == (b"cd57b23fa4bbad65", b"1")
+        assert hello == b"HELLO" and int(pid) > 0 and version == b"6" and len(challenge) == 16
         int(challenge, 16)
         yield sock, lines, pid, challenge
 
 
 def auth(challenge, password=PASSWORD):
-    return b"VER 5\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
+    return b"VER 6 cd57b23fa4bbad65 1\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
 
 
 class RelayTest(unittest.TestCase):
@@ -56,15 +57,17 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(lines.readline(), b"")
             with peer(port) as (other, response, _, second_nonce):
                 self.assertNotEqual(nonce, second_nonce)
-                other.sendall(b"VER 5\nMTX " + MTX + b"\n")
+                other.sendall(b"VER 6 cd57b23fa4bbad65 1\nMTX " + MTX + b"\n")
                 self.assertEqual(response.readline(), b"DENY\n")
                 self.assertEqual(response.readline(), b"")
 
     def test_refuses_wrong_version(self):
-        with relay() as port, peer(port) as (sock, lines, _, _):
-            sock.sendall(b"VER 4\n")
-            self.assertEqual(lines.readline(), b"REFUSE 5\n")
-            self.assertEqual(lines.readline(), b"")
+        with relay() as port:
+            for version in (b"VER 5", b"VER 6 0123456789abcdef 1", b"VER 6 cd57b23fa4bbad65 2"):
+                with peer(port) as (sock, lines, _, _):
+                    sock.sendall(version + b"\n")
+                    self.assertEqual(lines.readline(), b"REFUSE 6 cd57b23fa4bbad65 1\n")
+                    self.assertEqual(lines.readline(), b"")
 
     def test_split_coalesced_forward_with_id_no_echo_and_bye(self):
         with relay() as port, peer(port) as (b, rx, bid, bnonce):
@@ -139,6 +142,42 @@ class RelayTest(unittest.TestCase):
             a.sendall(b"WPN 2 -\nWPN 5 Weapon_Shield_001 " + near + b"\n")
             self.assertEqual(rx.readline(), b"WPN " + aid + b" 2 -\n")
             self.assertEqual(rx.readline(), b"WPN " + aid + b" 5 Weapon_Shield_001 " + near + b"\n")
+
+    def test_world_authority_follows_authentication_order(self):
+        with relay() as port, peer(port) as (late, promoted, lid, ln), peer(port) as (host, state, hid, hn):
+            host.sendall(auth(hn) + b"CAP WORLD\n")
+            self.assertEqual(state.readline(), b"WELCOME\n")
+            self.assertEqual(state.readline(), b"HOST " + hid + b" 1\n")
+            late.sendall(auth(ln) + b"CAP WORLD\n")
+            self.assertEqual(promoted.readline(), b"WELCOME\n")
+            self.assertEqual(promoted.readline(), b"HOST " + hid + b" 1\n")
+            late.sendall(b"WORLD 20 2 0 300 1\nPING\n")
+            self.assertEqual(promoted.readline(), b"PONG\n")
+            host.sendall(b"WORLD 360 2 0 300 1\nWORLD 35 2 0 300 2\nWORLD 35 2 0 300 1\n")
+            self.assertEqual(promoted.readline(), b"WORLD " + hid + b" 35 2 0 300 1\n")
+            host.shutdown(socket.SHUT_RDWR)
+            self.assertEqual(promoted.readline(), b"BYE " + hid + b"\n")
+            self.assertEqual(promoted.readline(), b"HOST " + lid + b" 1\n")
+            self.assertEqual(promoted.readline(), b"WORLD " + lid + b" 35 2 0 300 1\n")
+            with peer(port) as (back, rx, rid, rn):
+                back.sendall(auth(rn) + b"CAP WORLD\n")
+                self.assertEqual(rx.readline(), b"WELCOME\n")
+                self.assertEqual(rx.readline(), b"HOST " + lid + b" 1\n")
+                self.assertEqual(rx.readline(), b"WORLD " + lid + b" 35 2 0 300 1\n")
+                late.sendall(b"WORLD 45 1 0 301 0\n")
+                self.assertEqual(rx.readline(), b"WORLD " + lid + b" 45 1 0 301 0\n")
+
+    def test_disabled_world_sync_still_has_a_host(self):
+        with relay(sync_time="0") as port, peer(port) as (sock, lines, pid, nonce):
+            sock.sendall(auth(nonce) + b"CAP WORLD\n")
+            self.assertEqual(lines.readline(), b"WELCOME\n")
+            self.assertEqual(lines.readline(), b"HOST " + pid + b" 0\n")
+            with peer(port) as (other, remote, _, ononce):
+                other.sendall(auth(ononce) + b"CAP WORLD\n")
+                self.assertEqual(remote.readline(), b"WELCOME\n")
+                self.assertEqual(remote.readline(), b"HOST " + pid + b" 0\n")
+                sock.sendall(b"WORLD 50 2 0 300 0\nMTX " + MTX + b"\n")
+                self.assertEqual(remote.readline(), b"MTX " + pid + b" " + MTX + b"\n")
 
     def test_disconnects_on_oversize_unterminated_line(self):
         with relay() as port, peer(port) as (sock, lines, _, nonce):

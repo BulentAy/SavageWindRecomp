@@ -4,9 +4,10 @@
 
 // Lifecycle on the host thread, with the game-side caller quiescent at start.
 // No endpoint means no worker. A successful start does not imply authentication.
-bool coop_net_start(void);
+bool coop_net_start(const char *build_id);
 void coop_net_stop(void);
 bool coop_net_connected(void);
+const char *coop_net_error(void);  // permanent refusal, or NULL
 
 // Values in the optional v5 MTX field. Keep unknown/legacy values out of the playback table.
 typedef enum {
@@ -43,6 +44,16 @@ typedef struct {
     CoopGear gear[COOP_GEAR_SLOTS];
     float m[12];         // POSE only, row-major 3x4
 } CoopNetEvent;
+
+typedef struct {
+    uint64_t received_ms;
+    float time, moon_timer;        // time: 0..360; timer: -1 if unavailable
+    int weather, climate, moon;   // -1: unavailable
+} CoopWorld;
+
+// Game-thread snapshot exchange. Returns false when sync is disabled or not connected.
+bool coop_net_world(CoopWorld *world, bool *host);
+void coop_net_publish_world(const CoopWorld *world);
 
 // One game-thread caller. These never wait; push drops on overflow. Drain pop
 // to the newest pose, applying JOIN and LEFT in order. JOIN means first valid pose.

@@ -1,4 +1,4 @@
-// Native v5 pose transport. Only the worker touches sockets or wire bytes.
+// Native co-op transport. Only the worker touches sockets or wire bytes.
 #include "coop_net.h"
 #include "update_crypto.h"
 #include <locale.h>
@@ -34,7 +34,7 @@ typedef int Sock;
 #endif
 #endif
 
-enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 3000, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000 };
+enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 3000, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000, WORLD_MS = 500, PING_MS = 3000, SILENT_MS = 10000 };
 typedef struct {
     atomic_uint head, tail;
     CoopNetEvent data[QUEUE_SIZE];
@@ -46,7 +46,8 @@ static struct {
     atomic_bool running, connected;
     atomic_uint sent, received;
     struct sockaddr_in address;
-    char password[1025];
+    char password[1025], build[17];
+    atomic_int rejection;
     Queue tx, rx;
 } net = {.lifecycle = PTHREAD_MUTEX_INITIALIZER};
 
@@ -80,6 +81,21 @@ static uint64_t now_ms(void) {
 }
 
 bool coop_net_connected(void) { return atomic_load(&net.connected); }
+
+enum { INCOMPATIBLE = 1, BAD_PASSWORD };
+const char *coop_net_error(void) {
+    switch (atomic_load(&net.rejection)) {
+    case INCOMPATIBLE: return "Incompatible co-op version or game build";
+    case BAD_PASSWORD: return "Co-op password rejected";
+    default: return NULL;
+    }
+}
+
+static bool refuse(int reason) {
+    atomic_store(&net.rejection, reason);
+    fprintf(stderr, "[coop] %s\n", coop_net_error());
+    return false;
+}
 
 void coop_net_counts(unsigned *sent, unsigned *received) {
     *sent = atomic_load(&net.sent);
@@ -135,6 +151,40 @@ static void gear_reset(bool out) {
     pthread_mutex_unlock(&gear.lock);
 }
 
+static struct {
+    pthread_mutex_t lock;
+    bool enabled, host;
+    CoopWorld in, out;
+} world = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+bool coop_net_world(CoopWorld *sample, bool *host) {
+    uint64_t now = now_ms();
+    pthread_mutex_lock(&world.lock);
+    *sample = world.in;
+    *host = world.host;
+    bool enabled = world.enabled;
+    pthread_mutex_unlock(&world.lock);
+    if (!*host && now - sample->received_ms > STALE_MS) sample->received_ms = 0;
+    return enabled;
+}
+
+void coop_net_publish_world(const CoopWorld *sample) {
+    pthread_mutex_lock(&world.lock);
+    if (world.host) {
+        world.out = *sample;
+        world.out.received_ms = now_ms();
+    }
+    pthread_mutex_unlock(&world.lock);
+}
+
+static void world_role(bool enabled, bool host) {
+    pthread_mutex_lock(&world.lock);
+    world.enabled = enabled;
+    world.host = host;
+    world.in.received_ms = world.out.received_ms = 0;
+    pthread_mutex_unlock(&world.lock);
+}
+
 static bool digits(const char *s) { return *s && s[strspn(s, "0123456789")] == 0; }
 
 static uint32_t id_of(const char *s) {
@@ -158,9 +208,9 @@ static bool valid_pose(const float m[12]) {
 
 typedef struct {
     enum { CONNECTING, HELLO, WELCOME, ONLINE } phase;
-    uint32_t self, peer;
-    bool present, action;
-    uint64_t deadline, last_pose, next_tx, tx_deadline, next_gear;
+    uint32_t self, peer, host;
+    bool present, action, world_enabled;
+    uint64_t deadline, last_pose, next_tx, tx_deadline, next_gear, next_world, next_ping, last_rx;
     unsigned used, sent, pending, gear_turn;
     CoopGear gear_sent[COOP_GEAR_SLOTS];
     char line[ACTION_MAX_BYTES + 1], out[ACTION_MAX_BYTES + 2];
@@ -203,6 +253,24 @@ static bool wire_float(Session *s, const char *num, float *out) {
     if (*end || end == num || !(fabs(v) <= 100000.0)) return false;
     *out = (float)v;
     return true;
+}
+
+static bool small_int(const char *s, int max, int *out) {
+    if (!strcmp(s, "-1")) { *out = -1; return true; }
+    if (!digits(s) || strlen(s) > 2 || (*out = atoi(s)) > max) return false;
+    return true;
+}
+
+static void world_record(Session *s, char **f, uint64_t now) {
+    CoopWorld sample = {.received_ms = now};
+    if (!s->world_enabled || !s->host || id_of(f[1]) != s->host ||
+        !wire_float(s, f[2], &sample.time) || sample.time < 0 || sample.time >= 360 ||
+        !small_int(f[3], 8, &sample.weather) || !small_int(f[4], 63, &sample.climate) ||
+        !wire_float(s, f[5], &sample.moon_timer) || (sample.moon_timer != -1 && sample.moon_timer < 0) ||
+        !small_int(f[6], 1, &sample.moon)) return;
+    pthread_mutex_lock(&world.lock);
+    world.in = sample;
+    pthread_mutex_unlock(&world.lock);
 }
 
 static unsigned read_gear(Session *s, CoopGear *g, char **f, unsigned n) {
@@ -277,9 +345,7 @@ static void auth(Session *s, const char *challenge) {
     uc_sha256_update(&sha, challenge, 16);
     uc_sha256_update(&sha, net.password, strlen(net.password));
     uc_sha256_final(&sha, digest);
-    const char prefix[] = "VER 5\nAUTH ";
-    unsigned n = sizeof prefix - 1;
-    memcpy(s->out, prefix, n);
+    unsigned n = (unsigned)snprintf(s->out, sizeof s->out, "VER 6 %s 1\nAUTH ", net.build);
     for (unsigned i = 0; i < sizeof digest; i++) {
         s->out[n++] = hex[digest[i] >> 4];
         s->out[n++] = hex[digest[i] & 15];
@@ -309,21 +375,41 @@ static bool record(Session *s, uint64_t now) {
         if (*p) *p++ = 0;
     }
     if (s->phase == HELLO) {
-        if (n != 4 || strcmp(f[0], "HELLO") || !(s->self = id_of(f[1])) || strcmp(f[2], "5") ||
-            strlen(f[3]) != 16 || strspn(f[3], "0123456789abcdefABCDEF") != 16) return false;
+        if (n < 4 || strcmp(f[0], "HELLO") || !(s->self = id_of(f[1]))) return false;
+        if (n != 6 || strcmp(f[2], "6") || strcmp(f[4], net.build) || strcmp(f[5], "1"))
+            return refuse(INCOMPATIBLE);
+        if (strlen(f[3]) != 16 || strspn(f[3], "0123456789abcdefABCDEF") != 16) return false;
         auth(s, f[3]);
         s->phase = WELCOME;
         return true;
     }
     if (s->phase == WELCOME) {
+        if (n && !strcmp(f[0], "REFUSE")) return refuse(INCOMPATIBLE);
+        if (n == 1 && !strcmp(f[0], "DENY")) return refuse(BAD_PASSWORD);
         if (n != 1 || strcmp(f[0], "WELCOME") || s->pending) return false;
         s->phase = ONLINE;
-        memcpy(s->out, "CAP ACT\n", sizeof "CAP ACT\n" - 1);
+        const char caps[] = "CAP ACT\nCAP WORLD\n";
+        memcpy(s->out, caps, sizeof caps - 1);
         s->sent = 0;
-        s->pending = sizeof "CAP ACT\n" - 1;
+        s->pending = sizeof caps - 1;
+        s->next_ping = now + PING_MS;
         s->tx_deadline = now + TIMEOUT_MS;
         atomic_store(&net.connected, true);
         fprintf(stderr, "[coop] WELCOME id=%u\n", s->self);
+        return true;
+    }
+    if (n == 3 && !strcmp(f[0], "HOST")) {
+        uint32_t id = id_of(f[1]);
+        if (id && (!strcmp(f[2], "0") || !strcmp(f[2], "1")) && (id != s->host || s->world_enabled != (f[2][0] == '1'))) {
+            s->host = id;
+            s->world_enabled = f[2][0] == '1';
+            world_role(s->world_enabled, id == s->self);
+            fprintf(stderr, "[coop] HOST id=%u self=%d world=%d\n", id, id == s->self, s->world_enabled);
+        }
+        return true;
+    }
+    if (n == 7 && !strcmp(f[0], "WORLD")) {
+        world_record(s, f, now);
         return true;
     }
     if (n == 2 && !strcmp(f[0], "CAP") && !strcmp(f[1], "ACT")) {
@@ -452,6 +538,34 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
         if (status <= 0) return status == 0;
         s->phase = HELLO;
     }
+    if (s->phase == ONLINE && now - s->last_rx >= SILENT_MS) return false;
+    if (s->phase == ONLINE && !s->pending && now >= s->next_ping) {
+        memcpy(s->out, "PING\n", 5);
+        s->sent = 0;
+        s->pending = 5;
+        s->next_ping = now + PING_MS;
+        s->tx_deadline = now + TIMEOUT_MS;
+    }
+    if (s->phase == ONLINE && !s->pending && s->world_enabled && s->host == s->self && now >= s->next_world) {
+        pthread_mutex_lock(&world.lock);
+        CoopWorld sample = world.out;
+        pthread_mutex_unlock(&world.lock);
+        s->next_world = now + WORLD_MS;
+        if (sample.received_ms && now - sample.received_ms <= STALE_MS) {
+            const char *fmt = "WORLD %.9g %d %d %.9g %d\n";
+#ifdef _WIN32
+            int n = _snprintf_l(s->out, sizeof s->out, fmt, s->numeric, sample.time, sample.weather,
+                               sample.climate, sample.moon_timer, sample.moon);
+#else
+            int n = snprintf(s->out, sizeof s->out, fmt, sample.time, sample.weather,
+                             sample.climate, sample.moon_timer, sample.moon);
+#endif
+            if (n <= 0 || n > LINE_MAX_BYTES) return false;
+            s->sent = 0;
+            s->pending = (unsigned)n;
+            s->tx_deadline = now + TIMEOUT_MS;
+        }
+    }
     if (s->present && now - s->last_pose >= STALE_MS) leave(s, now);
     if (s->phase == ONLINE && !s->pending && now >= s->next_tx && local->received_ms &&
         now - local->received_ms <= STALE_MS && valid_pose(local->m)) {
@@ -550,6 +664,7 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
             s->line[s->used] = 0;
             s->used = 0;
             if (!record(s, now)) return false;
+            s->last_rx = now;
         } else {
             unsigned limit = s->action && s->used >= 4 && !memcmp(s->line, "ACT ", 4)
                 ? ACTION_MAX_BYTES : LINE_MAX_BYTES;
@@ -591,10 +706,13 @@ static void *worker(void *unused) {
             if (backoff < 4000) backoff *= 2;
         }
         if (fd != BAD_SOCKET && !step(&session, fd, now, &local)) {
+            if (session.phase == ONLINE) fprintf(stderr, "[coop] Connection lost; reconnecting\n");
             atomic_store(&net.connected, false);
+            world_role(false, false);
             leave(&session, now);
             net_close(fd);
             fd = BAD_SOCKET;
+            if (coop_net_error()) break;
             retry_at = now + backoff;
             local.received_ms = 0;
         } else if (session.phase == ONLINE && fd != BAD_SOCKET) backoff = 250;
@@ -605,6 +723,7 @@ static void *worker(void *unused) {
 #endif
     }
     if (fd != BAD_SOCKET) net_close(fd);
+    world_role(false, false);
     atomic_store(&net.connected, false);
 #ifdef _WIN32
     _free_locale(numeric);
@@ -615,12 +734,15 @@ static void *worker(void *unused) {
     return NULL;
 }
 
-bool coop_net_start(void) {
+bool coop_net_start(const char *build_id) {
     const char *endpoint = getenv("SAVAGEWIND_COOP_ENDPOINT");
     if (!endpoint || !*endpoint) return false;
     pthread_mutex_lock(&net.lifecycle);
     bool ok = atomic_load(&net.running);
     if (ok) goto done;
+    atomic_store(&net.rejection, 0);
+    if (!build_id || strspn(build_id, "0123456789abcdef") < 16) { refuse(INCOMPATIBLE); goto done; }
+    memcpy(net.build, build_id, 16);
 #ifdef _WIN32
     // The Windows narrow environment is not necessarily UTF-8.
     wchar_t wide[sizeof net.password];
@@ -657,6 +779,7 @@ bool coop_net_start(void) {
     atomic_store(&net.sent, 0);
     atomic_store(&net.received, 0);
     gear_reset(true);
+    world_role(false, false);
     atomic_store(&net.running, true);
     if (!pthread_create(&net.thread, NULL, worker, NULL)) { ok = true; goto done; }
     atomic_store(&net.running, false);

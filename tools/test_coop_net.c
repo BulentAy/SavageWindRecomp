@@ -23,7 +23,7 @@ static CoopGear sword(int peer) {
 }
 
 static int wire(void) {
-    assert(coop_net_start());
+    assert(coop_net_start("cd57b23fa4bbad65"));
     for (int i = 0; !coop_net_connected() && i < 700; i++) pause_ms(10);
     assert(coop_net_connected());
     puts("authenticated");
@@ -53,15 +53,22 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(argv[1], "wire")) return wire();
+    if (!strcmp(argv[1], "refuse")) {
+        assert(coop_net_start("cd57b23fa4bbad65"));
+        pause_ms(800);
+        assert(!coop_net_connected());
+        coop_net_stop();
+        return 0;
+    }
     if (!strcmp(argv[1], "off")) {
-        assert(!coop_net_start() && !coop_net_connected());
+        assert(!coop_net_start("cd57b23fa4bbad65") && !coop_net_connected());
         CoopNetEvent event;
         assert(!coop_net_pop(&event));
         return 0;
     }
     int me = atoi(argv[1]), other = 3 - me;
     assert(me == 1 || me == 2);
-    assert(coop_net_start());
+    assert(coop_net_start("cd57b23fa4bbad65"));
     CoopGear worn[COOP_GEAR_SLOTS] = {[1] = sword(me)}, seen[COOP_GEAR_SLOTS];
     coop_net_set_gear(worn);
     for (int round = 1; round <= 2; round++) {
@@ -69,7 +76,21 @@ int main(int argc, char **argv) {
         assert(coop_net_connected());
         int seq = 0, last = -1, received = 0, goal = round == 1 ? 100 : 3;
         uint32_t id = 0;
+        bool world_synced = false;
         for (int tick = 0; tick < 2400; tick++) {
+            CoopWorld state;
+            bool host;
+            if (coop_net_world(&state, &host)) {
+                if (host) {
+                    const CoopWorld sample = {.time = 77.25f, .weather = 7, .climate = 63, .moon_timer = 41.5f, .moon = 1};
+                    coop_net_publish_world(&sample);
+                    world_synced = true;
+                } else if (state.received_ms) {
+                    assert(state.time == 77.25f && state.weather == 7 && state.climate == 63);
+                    assert(state.moon_timer == 41.5f && state.moon == 1);
+                    world_synced = true;
+                }
+            }
             CoopNetEvent event;
             while (coop_net_pop(&event)) {
                 if (event.type == COOP_NET_JOIN) {
@@ -128,9 +149,10 @@ int main(int argc, char **argv) {
                 assert(coop_net_push(matrix, 101 + seq % 11, clips));
             }
             if (round == 2 && received >= goal && seq >= 12) {
+                assert(world_synced);
                 coop_net_stop();
                 assert(!coop_net_connected() && !coop_net_push((float[12]){0}, 0, NULL));
-                assert(coop_net_start());
+                assert(coop_net_start("cd57b23fa4bbad65"));
                 assert(!coop_net_pop(&event));
                 coop_net_stop();
                 return 0;
@@ -139,7 +161,10 @@ int main(int argc, char **argv) {
         }
         assert(!"timed out waiting for relay traffic or disconnect");
     disconnected:
-        assert(!coop_net_connected());
+        assert(world_synced && !coop_net_connected());
+        CoopWorld cleared;
+        bool host;
+        assert(!coop_net_world(&cleared, &host) && !cleared.received_ms && !host);
         puts("disconnected");
     }
     return 1;

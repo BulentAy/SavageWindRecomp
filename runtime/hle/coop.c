@@ -830,9 +830,9 @@ static void actor_diag(uint64_t link, const float l[12]) {
 
 // Effects Link's XLink plays (the spin attack, a charge level) go to the free slots as items "Weapon_XL<key>", and
 // the ghost's XLink (Link's) plays them. Ambient keys every actor plays stay out; Daruk's and Urbosa's keys go their
-// own way (fx_keys, the spirit copy). Of a weapon's own keys only a blade's trail ("Blur_Default", as
-// Weapon_X<slot>) is sent, and played only on a CoopB_ blade (real_blade, trail_safe): on a monk-class copy the trail
-// crashed the game's effect update (1.9.0, read at 0x8).
+// own way (fx_keys, the spirit copy). A held blade's own keys (blade_key: its trail "Blur_Default", a guardian blade's
+// energy "Himo"/"Light") are sent as Weapon_X<slot><key> and played only on a CoopB_ blade (real_blade, trail_safe): on a
+// monk-class copy the trail crashed the game's effect update (1.9.0, read at 0x8).
 #define XFX_PREFIX "Weapon_X"
 // Only keys seen played safely on the ghost (a monk-class actor with Link's effect users) are sent or played:
 // another of Link's keys may expect the Player's own state, as the sword trail expected a weapon's.
@@ -886,6 +886,12 @@ static bool trail_safe(const char *weapon, uint64_t blade) {
 
 _Static_assert(COOP_GEAR_SLOTS <= 10, "Weapon_X<slot>: one digit");
 
+// A held blade's keys sent and played (seen safe on its copy): its trail, a guardian blade's energy edge ("Himo") and
+// glow ("Light"), on the bones its "On" form places (blade_form). Not the draw's flash ("Activate"): slots are few.
+static bool blade_key(const char *key) {
+    return !strcmp(key, "Blur_Default") || !strcmp(key, "Light") || !strcmp(key, "Himo");
+}
+
 static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear gear[COOP_GEAR_SLOTS]) {
     struct { uint64_t key; char name[COOP_GEAR_NAME]; } fx[COOP_GEAR_SLOTS];
     unsigned nfx = 0;
@@ -897,9 +903,7 @@ static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear 
         for (char *k = keys, *end; *k && nfx < COOP_GEAR_SLOTS; k = end) {
             end = k + strcspn(k, " ");
             if (*end) *end++ = 0;
-            // (a held blade: only its trail; a guardian blade's energy ("Light") sits on bones its own animation
-            // places, which the copy does not play: on the ghost it hung off the blade)
-            if (t < 0 ? !mirrored_key(k) : strcmp(k, "Blur_Default")) continue;
+            if (t < 0 ? !mirrored_key(k) : !blade_key(k)) continue;
             snprintf(fx[nfx].name, sizeof fx[nfx].name, XFX_PREFIX "%c%s", t < 0 ? 'L' : '0' + t, k);
             bool twice = false;  // (the same key on the same actor)
             for (unsigned f = 0; f < nfx; f++) twice |= !strcmp(fx[f].name, fx[nfx].name);
@@ -1241,6 +1245,24 @@ static bool fx_release(Cpu *c, uint64_t actor, bool kill) {
     return true;
 }
 
+// A blade with forms (a guardian blade: its energy blade "On" in the hand, "Off" on the back; AS bank 0): the
+// holder's equip plays "On" on the real weapon, while the copy's own class, held by no one, puts it back "Off" each
+// update (its energy effects, on the bones "On" places, hung off it). The copy is given the form of where the sender
+// holds it, each update the class undid it.
+static void blade_form(Cpu *c, int s, uint64_t actor, unsigned bone) {
+    uint64_t as = actor ? read_ptr(actor + 0x560) : 0, track = as ? as_track(as, 0, 0) : 0, result;
+    char now[32] = {0};
+    if (!as_name || !track || !as_sequence(track, now, sizeof now)) return;
+    if (strcmp(now, "On") && strcmp(now, "Off") && strcmp(now, "WeaponEquipOn")) return;  // (no forms)
+    const char *want = bone == 50 || bone == 26 || bone == 34 || bone == 10 ? "On" : "Off";  // (a hand or its wrist)
+    if (!strcmp(now, want)) return;
+    strcpy(as_name->name, want);
+    uint64_t args[] = {as, (uintptr_t)as_name, 0, 0, 1};
+    static unsigned told;
+    if (call(c, "playAS", g_site.coop_play_as, args, 5, &result) && told < 4)
+        told++, LOG("[coop] BLADE FORM slot=%d %s -> %s\n", s, now, want);
+}
+
 // The ghost's weapons, each update while it is alive and placed at g.
 static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, const float g[12],
                        const CoopGear in_[COOP_GEAR_SLOTS]) {
@@ -1308,7 +1330,7 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             int w = t - '0';  // (a blade's trail plays only on the game's own weapon actor: real_blade)
             uint64_t on = t == 'L' && mirrored_key(key) ? ghost.actor
                           // (slot w as it is this update: one not yet updated, w > s, waits for the next)
-                          : w >= 0 && w < COOP_GEAR_SLOTS && w != s && !strcmp(key, "Blur_Default") &&
+                          : w >= 0 && w < COOP_GEAR_SLOTS && w != s && blade_key(key) &&
                                     !strcmp(carried.slot[w].name, in[w].name) && carried.pending != (unsigned)w + 1 &&
                                     real_blade(carried.slot[w].name) && frame > carried.slot[w].woke &&
                                     trail_safe(carried.slot[w].name, carried.slot[w].actor)
@@ -1351,6 +1373,7 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
                 LOG("[coop] GEAR GRIP slot=%d %s bone=%u%s\n", s, sl->name, want, engine ? " engine" : bound ? "" : " off");
                 sl->bone = bound;
             }
+            if (real_blade(sl->name) && special_blade(sl->name)) blade_form(c, s, sl->actor, want);
             if (engine) continue;
             unbind_gear(sl->actor, s);
             float real[12];

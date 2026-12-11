@@ -34,7 +34,7 @@ typedef int Sock;
 #endif
 #endif
 
-enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 6144, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000, WORLD_MS = 500, PING_MS = 3000, SILENT_MS = 10000 };
+enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 6144, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000, KEEP_MS = 1000, HOLD_MS = 60000, WORLD_MS = 500, PING_MS = 3000, SILENT_MS = 10000 };
 typedef struct {
     atomic_uint head, tail;
     CoopNetEvent data[QUEUE_SIZE];
@@ -213,6 +213,10 @@ typedef struct {
     uint64_t deadline, last_pose, next_tx, tx_deadline, next_gear, next_world, next_ping, last_rx;
     unsigned used, sent, pending, gear_turn;
     CoopGear gear_sent[COOP_GEAR_SLOTS];
+    // The last pose sent, sent again every KEEP_MS while the game makes none (a menu stops its updates) for up to
+    // HOLD_MS after it was made: the peer's ghost stays, still, instead of leaving after STALE_MS.
+    CoopNetEvent held;
+    uint64_t held_ms, last_send;
     char line[ACTION_MAX_BYTES + 1], out[ACTION_MAX_BYTES + 2];
 #ifdef _WIN32
     _locale_t numeric;
@@ -570,11 +574,13 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
         }
     }
     if (s->present && now - s->last_pose >= STALE_MS) leave(s, now);
-    if (s->phase == ONLINE && !s->pending && now >= s->next_tx && local->received_ms &&
-        now - local->received_ms <= STALE_MS && valid_pose(local->m)) {
-        const float *m = local->m;
+    const bool fresh = local->received_ms && now - local->received_ms <= STALE_MS;
+    const bool keep = !fresh && s->held_ms && now - s->last_send >= KEEP_MS && now - s->held_ms <= HOLD_MS;
+    CoopNetEvent *ev = fresh ? local : &s->held;
+    if (s->phase == ONLINE && !s->pending && now >= s->next_tx && (fresh || keep) && valid_pose(ev->m)) {
+        const float *m = ev->m;
         const char *fmt = "MTX %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d";
-#define POSE_ARGS m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], (int)local->anim
+#define POSE_ARGS m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], (int)ev->anim
 #ifdef _WIN32
         int len = _snprintf_l(s->out, sizeof s->out, fmt, s->numeric, POSE_ARGS);
 #else
@@ -582,9 +588,9 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
 #endif
 #undef POSE_ARGS
         if (len <= 0 || len >= LINE_MAX_BYTES) return false;
-        unsigned layers = s->action ? COOP_CLIP_LAYERS : local->clips[0].name[0] ? 1 : 0;
+        unsigned layers = s->action ? COOP_CLIP_LAYERS : ev->clips[0].name[0] ? 1 : 0;
         for (unsigned i = 0; i < layers; i++) {
-            const CoopClip *clip = &local->clips[i];
+            const CoopClip *clip = &ev->clips[i];
             const char *name = clip->name[0] ? clip->name : "-";
             double phase = clip->name[0] ? clip->frame : 0;
 #ifdef _WIN32
@@ -598,7 +604,7 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
         if (s->action) {
             memcpy(s->out, "ACT", 3);
             for (unsigned i = 0; i < COOP_GEAR_SLOTS; i++) {
-                CoopGear *g = &local->gear[i];
+                CoopGear *g = &ev->gear[i];
                 g->name[COOP_GEAR_NAME - 1] = 0;
                 const float *r = g->m;
                 if (!gear_name(g->name) || !gear_pose(r)) {
@@ -633,10 +639,12 @@ static bool step(Session *s, Sock fd, uint64_t now, CoopNetEvent *local) {
         s->out[len++] = '\n';
         s->sent = 0;
         s->pending = (unsigned)len;
-        s->next_tx = now + (s->action || local->clips[0].name[0]
+        s->next_tx = now + (s->action || ev->clips[0].name[0]
                             ? POSE_MS / 2 : POSE_MS);
         atomic_fetch_add(&net.sent, 1);
         s->tx_deadline = now + TIMEOUT_MS;
+        if (fresh) s->held = *local, s->held_ms = local->received_ms;
+        s->last_send = now;
         local->received_ms = 0;
     }
     if (s->phase == ONLINE && !s->pending && now >= s->next_gear) {

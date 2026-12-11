@@ -849,6 +849,25 @@ static bool blade_name(const char *weapon) {  // a sword, two-handed sword or sp
            !strncmp(weapon, "Weapon_Spear_", 13);
 }
 
+// A blade with an effect set of its own (Effect/<weapon or its effect user>.sesetlist, 1.9.0: guardian, elemental, champion and other
+// special blades): its trail crashed the game's effect update on the ghost's copy (read at 0x8, as on the monk-class
+// copy), so it is neither sent nor played; the blade itself is still carried.
+static bool own_effects(const char *weapon) {
+    static const char *const list[] = {
+        "Lsword_013", "Lsword_014", "Lsword_015", "Lsword_016", "Lsword_017", "Lsword_018", "Lsword_023", "Lsword_033",
+        "Lsword_034", "Lsword_035", "Spear_013", "Spear_014", "Spear_015", "Spear_016", "Spear_017", "Spear_018",
+        "Spear_023", "Spear_033", "Spear_034", "Spear_035", "Sword_007", "Sword_008", "Sword_009", "Sword_013",
+        "Sword_014", "Sword_015", "Sword_016", "Sword_017", "Sword_018", "Sword_020", "Sword_023", "Sword_033",
+        "Sword_034", "Sword_035", "Sword_048", "Sword_049", "Sword_050", "Sword_056", "Sword_059", "Sword_061",
+        "Sword_062", "Sword_070", "Sword_500", "Sword_502",
+        // (and those whose effect user is such an actor: big boomerang, torch, boomerang, fire rod, Sword_502's)
+        "Lsword_051", "Sword_043", "Sword_051", "Sword_060", "Sword_503"};
+    if (strncmp(weapon, "Weapon_", 7)) return false;
+    for (size_t i = 0; i < sizeof list / sizeof *list; i++)
+        if (!strcmp(weapon + 7, list[i])) return true;
+    return false;
+}
+
 _Static_assert(COOP_GEAR_SLOTS <= 10, "Weapon_X<slot>: one digit");
 
 static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear gear[COOP_GEAR_SLOTS]) {
@@ -856,7 +875,8 @@ static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear 
     unsigned nfx = 0;
     for (int t = -1; t < COOP_GEAR_SLOTS && nfx < COOP_GEAR_SLOTS; t++) {  // (t >= 0: a blade's trail, slot t)
         uint64_t a = t < 0 ? link : next[t];
-        if (!a || (a & 7) || (t >= 0 && !blade_name(gear[t].name))) continue;  // (only a blade's trail is sent)
+        if (!a || (a & 7) || (t >= 0 && (!blade_name(gear[t].name) || own_effects(gear[t].name))))
+            continue;  // (only a plain blade's trail is sent)
         char keys[512];
         xlink_keys(a, keys, sizeof keys);
         for (char *k = keys, *end; *k && nfx < COOP_GEAR_SLOTS; k = end) {
@@ -1252,7 +1272,8 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
                           // (slot w as it is this update: one not yet updated, w > s, waits for the next)
                           : w >= 0 && w < COOP_GEAR_SLOTS && w != s && !strcmp(key, "Blur_Default") &&
                                     !strcmp(carried.slot[w].name, in[w].name) && carried.pending != (unsigned)w + 1 &&
-                                    real_blade(carried.slot[w].name) && frame > carried.slot[w].woke
+                                    real_blade(carried.slot[w].name) && !own_effects(carried.slot[w].name) &&
+                                    frame > carried.slot[w].woke
                               ? carried.slot[w].actor
                               : 0;
             if (!fx_done[s] && on && frame >= fx_next[s]) {

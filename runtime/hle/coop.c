@@ -851,7 +851,10 @@ static bool blade_name(const char *weapon) {  // a sword, two-handed sword or sp
 
 // A blade with an effect set of its own (Effect/<weapon or its effect user>.sesetlist, 1.9.0: guardian, elemental, champion and other
 // special blades): its trail crashed the game's effect update on the ghost's copy (read at 0x8, as on the monk-class
-// copy), so it is neither sent nor played; the blade itself is still carried.
+// copy), so it is neither sent nor played; the blade itself is still carried. (1.9.0: such a trail's emitter callback,
+// 0x7001510a90, reads its holder's ActorParam (+0x570, +0x148, +0x2c0) via 0x700152ff4c; the copy has no holder, the
+// game gives a static stand-in without one, and the read of +8 of null faults. The Master Sword's own trail has no
+// such callback: played on the ghost without fault, it is not listed.)
 static bool own_effects(const char *weapon) {
     static const char *const list[] = {
         "Lsword_013", "Lsword_014", "Lsword_015", "Lsword_016", "Lsword_017", "Lsword_018", "Lsword_023", "Lsword_033",
@@ -859,10 +862,12 @@ static bool own_effects(const char *weapon) {
         "Spear_023", "Spear_033", "Spear_034", "Spear_035", "Sword_007", "Sword_008", "Sword_009", "Sword_013",
         "Sword_014", "Sword_015", "Sword_016", "Sword_017", "Sword_018", "Sword_020", "Sword_023", "Sword_033",
         "Sword_034", "Sword_035", "Sword_048", "Sword_049", "Sword_050", "Sword_056", "Sword_059", "Sword_061",
-        "Sword_062", "Sword_070", "Sword_500", "Sword_502",
+        "Sword_062", "Sword_500", "Sword_502",
         // (and those whose effect user is such an actor: big boomerang, torch, boomerang, fire rod, Sword_502's)
         "Lsword_051", "Sword_043", "Sword_051", "Sword_060", "Sword_503"};
-    if (strncmp(weapon, "Weapon_", 7)) return false;
+    static int all = -1;  // (diagnostic, SAVAGEWIND_COOP_ALLTRAILS: play them anyway)
+    if (all < 0) all = getenv("SAVAGEWIND_COOP_ALLTRAILS") != NULL;
+    if (all || strncmp(weapon, "Weapon_", 7)) return false;
     for (size_t i = 0; i < sizeof list / sizeof *list; i++)
         if (!strcmp(weapon + 7, list[i])) return true;
     return false;

@@ -34,7 +34,7 @@ typedef int Sock;
 #endif
 #endif
 
-enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 3000, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000, WORLD_MS = 500, PING_MS = 3000, SILENT_MS = 10000 };
+enum { LINE_MAX_BYTES = 400, ACTION_MAX_BYTES = 6144, QUEUE_SIZE = 32, TIMEOUT_MS = 5000, POSE_MS = 100, STALE_MS = 2000, WORLD_MS = 500, PING_MS = 3000, SILENT_MS = 10000 };
 typedef struct {
     atomic_uint head, tail;
     CoopNetEvent data[QUEUE_SIZE];
@@ -234,7 +234,10 @@ static bool gear_name(const char *name) {
            strspn(name + 7, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == n - 7;
 }
 
-static bool gear_bone(unsigned bone) { return bone == 26 || bone == 50 || bone == 92 || bone == 104; }
+// (the hand joints and the wrists they hang from: a hand item is sent against its wrist)
+static bool gear_bone(unsigned bone) {
+    return bone == 10 || bone == 26 || bone == 34 || bone == 50 || bone == 92 || bone == 104;
+}
 
 static bool gear_pose(const float m[12]) {
     return valid_pose(m) && fabsf(m[3]) <= COOP_GEAR_REACH && fabsf(m[7]) <= COOP_GEAR_REACH &&
@@ -345,7 +348,7 @@ static void auth(Session *s, const char *challenge) {
     uc_sha256_update(&sha, challenge, 16);
     uc_sha256_update(&sha, net.password, strlen(net.password));
     uc_sha256_final(&sha, digest);
-    unsigned n = (unsigned)snprintf(s->out, sizeof s->out, "VER 6 %s 1\nAUTH ", net.build);
+    unsigned n = (unsigned)snprintf(s->out, sizeof s->out, "VER 6 %s 2\nAUTH ", net.build);
     for (unsigned i = 0; i < sizeof digest; i++) {
         s->out[n++] = hex[digest[i] >> 4];
         s->out[n++] = hex[digest[i] & 15];
@@ -376,7 +379,7 @@ static bool record(Session *s, uint64_t now) {
     }
     if (s->phase == HELLO) {
         if (n < 4 || strcmp(f[0], "HELLO") || !(s->self = id_of(f[1]))) return false;
-        if (n != 6 || strcmp(f[2], "6") || strcmp(f[4], net.build) || strcmp(f[5], "1"))
+        if (n != 6 || strcmp(f[2], "6") || strcmp(f[4], net.build) || strcmp(f[5], "2"))
             return refuse(INCOMPATIBLE);
         if (strlen(f[3]) != 16 || strspn(f[3], "0123456789abcdefABCDEF") != 16) return false;
         auth(s, f[3]);

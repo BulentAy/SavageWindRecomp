@@ -33,7 +33,7 @@ def check_wire(client, env):
                     sock.settimeout(3)
                     challenge = b"01ABab9876543210"
                     sock.sendall(b"HEL")
-                    sock.sendall(b"LO 7 6 " + challenge + b" cd57b23fa4bbad65 1\n")
+                    sock.sendall(b"LO 7 6 " + challenge + b" cd57b23fa4bbad65 2\n")
                     assert lines.readline() + lines.readline() == auth(challenge)
                     sock.sendall(b"WELCOME\nMT")
                     assert stream.get(timeout=4) == "authenticated"
@@ -63,7 +63,7 @@ def check_refusal(client, env):
             with server.accept()[0] as sock, sock.makefile("rb") as lines:
                 sock.settimeout(3)
                 challenge = b"01ABab9876543210"
-                sock.sendall(b"HELLO 1 6 " + challenge + b" cd57b23fa4bbad65 1\n")
+                sock.sendall(b"HELLO 1 6 " + challenge + b" cd57b23fa4bbad65 2\n")
                 assert lines.readline() + lines.readline() == auth(challenge)
                 sock.sendall(b"REFUSE 6 0123456789abcdef 1\n")
             _, log = proc.communicate(timeout=4)

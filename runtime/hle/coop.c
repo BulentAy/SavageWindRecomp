@@ -10,6 +10,7 @@
 #include "game_sites.h"
 #include "hle.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
 
@@ -74,10 +75,11 @@ static struct {
     double last_ms;  // newest pose, game-thread receive time
     struct { double ms; CoopNetEvent sample; } ring[SAMPLES];  // oldest first
     enum Ghost state;
-    char playing[COOP_CLIP_LAYERS][64];
+    char playing[COOP_CLIP_LAYERS + 1][64];  // (+1: bank 1 track 1, the upper layer)
+    float frame[COOP_CLIP_LAYERS + 1];       // (the last frame asked of each, to see an equip clip start over)
     bool gone, recycle, wrote;
     uint64_t link, creator, actor, deadline;
-    struct { uint64_t actor; char playing[COOP_CLIP_LAYERS][64]; bool off; } piece[PIECES];
+    struct { uint64_t actor; char playing[COOP_CLIP_LAYERS + 1][64]; float frame[COOP_CLIP_LAYERS + 1]; bool off; } piece[PIECES];
     unsigned pending;  // 1 + the piece whose creation is pending, 0 none
     uint64_t piece_deadline;
     float put[12], err_max, link_at_spawn[3];
@@ -94,14 +96,14 @@ static struct {
     float logged[COOP_GEAR_SLOTS][3];  // relative position last logged (a move of 30 cm is logged: drawn/sheathed)
 } worn;
 static struct {
-    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; unsigned bone, strays; bool off, nobind; float put[12]; } slot[COOP_GEAR_SLOTS];
+    struct { uint64_t actor, woke; char name[COOP_GEAR_NAME]; unsigned bone, strays; bool off, nobind, loose; float put[12]; } slot[COOP_GEAR_SLOTS];
     unsigned pending;  // 1 + the slot whose creation is pending, 0 none
     uint64_t deadline;
 } carried;
 // Grip check (hand-held gear), logged every GRIP_EVERY updates: weapon origin vs the ghost's bind joint x grip
 // (0 when the game placed it on the joint this frame) and vs its wrist; the same wrist distance for our own Link.
 enum { GRIP_EVERY = 60 };
-enum { GS_JOINT, GS_HAND, GS_TX_HAND, GS_BACK, GS_KINDS };
+enum { GS_JOINT, GS_HAND, GS_TX_HAND, GS_BACK, GS_VS_REAL, GS_KINDS };
 static uint64_t bind_info[COOP_GEAR_SLOTS];  // guest ModelBindInfo per slot (allocated once, never freed)
 static struct { float max[GS_KINDS], sum[GS_KINDS]; unsigned n[GS_KINDS]; } grip_stats;
 static void grip_stat(int k, float v) {
@@ -113,8 +115,11 @@ static void grip_stat(int k, float v) {
 
 int g_coop_local;  // 1: local test, 2: network ghost (patches.py _vfr_ratio calls rt_coop_update while set)
 
+static void fx_forget(void), fx_drop(void);
+
 RT_ON_RESET(coop_reset) {
     g_coop_local = 0;
+    fx_drop();
     scratch = NULL;
     as_name = NULL;
     bone_result = NULL;
@@ -387,23 +392,28 @@ static uint64_t as_frame(const AsTable table[3], const AsCell *cell) {
     return (cell->flags & 9) == 9 && cell->frame < table[1].n ? table[1].data + 32 * cell->frame : 0;
 }
 
+// The player sequences the ghost has (tools/coop_ghost_assets.py MIRRORED_PREFIXES / MIRRORED_NAMES): weapon
+// actions, throws, rolls, crouching, damage, shield surfing, paraglider, climbing, swimming, sliding, ladders.
 static bool mirrored_sequence(const char *seq) {
+    static const char *const prefixes[] = {
+        "Cut", "Guard", "Bow", "WeaponEquip", "ItemEquip", "WeaponThrow", "Squat", "Damage", "LandDamage", "Surfing",
+        "ParaEquip", "ParashawlGlide", "Climb", "Swim", "Slide", "SlippingDown", "Wall", "Ladder", "StaminaOut", "Step",
+        "BackJump",
+    };
     static const char *const names[] = {
         "Wait", "Move", "Turn", "Jump", "Fall", "Land", "MoveAttention", "WaitAttention", "TurnAttention",
-        "BackJump", "BackJumpLand", "Step", "StepLand", "MoveUpper", "WaitUpper", "MoveAttentionUpper",
-        "WaitAttentionUpper", "MoveUnsteadyUpper", "SquatMoveUpper", "SquatWaitUpper", "SquatBowTurn", "SquatBowWait",
+        "MoveUpper", "WaitUpper", "MoveAttentionUpper", "WaitAttentionUpper", "MoveUnsteadyUpper",
+        "FrontRoll", "Brake", "WaitUnsteady", "WaitDamage", "JumpStagger",
     };
-    if (!strncmp(seq, "Cut", 3) || !strncmp(seq, "Guard", 5) || !strncmp(seq, "Bow", 3) ||
-        !strncmp(seq, "WeaponEquip", 11) || !strncmp(seq, "ItemEquip", 9)) return true;
+    for (unsigned i = 0; i < sizeof prefixes / sizeof *prefixes; i++)
+        if (!strncmp(seq, prefixes[i], strlen(prefixes[i]))) return true;
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(seq, names[i])) return true;
     return false;
 }
 
-static CoopClip local_clip(uint64_t track) {
+static CoopClip leaf_clip(uint64_t track, const char *seq) {
     CoopClip clip = {0};
-    char seq[32];
-    if (!as_sequence(track, seq, sizeof seq) || !mirrored_sequence(seq)) return clip;
     AsTable table[3];
     uint8_t map[512];
     AsCell cells[255];
@@ -424,6 +434,90 @@ static CoopClip local_clip(uint64_t track) {
         weight = cell->weight;
     }
     return clip;
+}
+
+// Animation and grip diagnostics (ASDIAG, GRIPMAT) only with SAVAGEWIND_COOP_DIAG set.
+static bool coop_diag(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SAVAGEWIND_COOP_DIAG") != NULL;
+    return on;
+}
+
+static CoopClip local_clip(uint64_t track) {
+    char seq[32];
+    if (!as_sequence(track, seq, sizeof seq) || !mirrored_sequence(seq)) return (CoopClip){0};
+    return leaf_clip(track, seq);
+}
+
+// The equip bank (2) drops its sequence name when WeaponEquipOn/Off ends but keeps evaluating that clip's last
+// frame, which poses the arms and the weapon joints for as long as the weapon stays drawn (or sheathed). The ghost's
+// own copy of the clip would end there, so the last named clip is sent on at the frame the bank holds.
+static CoopClip equip_clip(uint64_t track) {
+    static CoopClip last;
+    CoopClip clip = local_clip(track);
+    char seq[32];
+    if (clip.name[0]) last = clip;
+    else if (last.name[0] && as_sequence(track, seq, sizeof seq) && !seq[0]) {
+        char held[32];
+        const char *tail = strrchr(last.name, '_');
+        if (tail && tail - last.name > 9 && (size_t)(tail - last.name - 9) < sizeof held) {
+            memcpy(held, last.name + 9, tail - last.name - 9);
+            held[tail - last.name - 9] = 0;
+            clip = leaf_clip(track, held);  // (same leaf, or it is something else: send nothing)
+            if (strcmp(clip.name, last.name)) clip = (CoopClip){0};
+        }
+    } else last = (CoopClip){0};
+    return clip;
+}
+
+// (diagnostic, coop/grip-sync-test) Every track of every bank with its sequence and its evaluated leaves, so the
+// one-handed weapon hold pose can be found: which bank/track/leaf carries it and at what weight.
+static void as_diag(uint64_t as) {
+    uint32_t nbanks = 0;
+    uint64_t banks = as ? read_ptr(as + 0xc0) : 0;
+    if (!banks || !control_mem_peek(as + 0xb8, &nbanks, sizeof nbanks) || nbanks > 8) return;
+    for (unsigned b = 0; b < nbanks; b++) {
+        uint32_t ntracks = 0;
+        if (!control_mem_peek(banks + 0x50 * b + 0x20, &ntracks, sizeof ntracks) || ntracks > 8) continue;
+        for (unsigned t = 0; t < ntracks; t++) {
+            uint64_t track = as_track(as, b, t);
+            char seq[48] = "-", line[400];
+            AsTable table[3];
+            uint8_t map[512];
+            AsCell cells[255];
+            int len = 0;
+            as_sequence(track, seq, sizeof seq);
+            if (as_tables(track, table) && control_mem_peek(table[2].data, map, table[2].n) &&
+                control_mem_peek(table[0].data, cells, table[0].n * sizeof *cells))
+                for (unsigned i = 0; i < table[2].n && len < (int)sizeof line - 40; i++) {
+                    if (map[i] >= table[0].n) continue;
+                    const AsCell *cell = &cells[map[i]];
+                    AsFrame frame;
+                    uint64_t addr = as_frame(table, cell);
+                    if (!(cell->weight > 0.01f) || !addr || !control_mem_peek(addr, &frame, sizeof frame)) continue;
+                    len += snprintf(line + len, sizeof line - len, " %u:%.2f@%.1f", i, cell->weight, frame.current);
+                }
+            if (len || strcmp(seq, "-")) LOG("[coop] ASDIAG bank=%u track=%u/%u %s%s\n", b, t, ntracks, seq, len ? line : "");
+        }
+    }
+}
+
+static bool clip_is(const char *clip, const char *seq) {  // CoopClip_<seq>_<n>
+    size_t n = strlen(seq);
+    return !strncmp(clip, "CoopClip_", 9) && !strncmp(clip + 9, seq, n) && clip[9 + n] == '_';
+}
+
+// Upper-track sequences that always override track 0 (bow aim, fire and reload).
+static bool upper_override(const char *clip) {
+    return !strncmp(clip, "CoopClip_Bow", 12) || !strncmp(clip, "CoopClip_SquatBow", 17);
+}
+
+// Track-0 sequences an upper hold pose (WaitUpper, MoveUpper...) is layered on.
+static bool locomotion_clip(const char *clip) {
+    static const char *const seqs[] = {"Wait", "Move", "Turn", "WaitAttention", "MoveAttention", "TurnAttention",
+                                       "SquatWait", "SquatMove", "SquatAtnMove", "WaitUnsteady"};
+    for (unsigned i = 0; i < sizeof seqs / sizeof *seqs; i++) if (clip_is(clip, seqs[i])) return true;
+    return !clip[0];
 }
 
 static void seek_clip(uint64_t track, const CoopClip *clip) {
@@ -457,38 +551,69 @@ static void animate(Cpu *c, CoopAnim anim, const CoopClip clips[COOP_CLIP_LAYERS
         uint64_t actor = p < 0 ? ghost.actor : ghost.piece[p].actor;
         uint64_t as = actor ? read_ptr(actor + 0x560) : 0;
         if (!as) continue;
-        for (unsigned bank = 0; bank < COOP_CLIP_LAYERS; bank++) {
-            char *playing = p < 0 ? ghost.playing[bank] : ghost.piece[p].playing[bank];
+        // A hold pose (WaitUpper, MoveUpper...) is layered on the body clip in bank 1 on the sender: track 0
+        // plays the body clip and track 1 the hold pose over it, which leaves joints the pose does not key (the
+        // other arm) to the body clip. The ghost does the same instead of playing the hold pose alone.
+        const bool layered = !strncmp(clips[0].name, "CoopClip_", 9) && !strncmp(clips[1].name, "CoopClip_", 9) &&
+                             strstr(clips[1].name, "Upper_") && as_track(as, 1, 1);
+        for (unsigned slot = 0; slot <= COOP_CLIP_LAYERS; slot++) {
+            const unsigned bank = slot == COOP_CLIP_LAYERS ? 1 : slot, layer = slot == COOP_CLIP_LAYERS;
+            char *playing = p < 0 ? ghost.playing[slot] : ghost.piece[p].playing[slot];
             const CoopClip *clip = &clips[bank];
-            if (bank == 1 && !clip->name[0]) clip = &clips[0];
+            if (bank == 1 && (!clip->name[0] || (layered && !layer))) clip = &clips[0];
+            // (track 1 is left alone until a hold pose comes; after one it follows track 0's clip)
+            if (layer && !layered && !playing[0]) continue;
             bool exact = !strncmp(clip->name, "CoopClip_", 9);
             if (bank == 2 && !exact) { playing[0] = 0; continue; } // equip bank clears itself at the end
-            if (bank && !as_track(as, bank, 0)) continue;
+            if (bank && !as_track(as, bank, layer)) continue;
             const char *name = exact ? clip->name : fallback;
-            uint64_t track = as_track(as, bank, 0);
-            if (strcmp(playing, name)) {
-                uint64_t result, args[] = {as, (uintptr_t)as_name, bank, 0, 1};
+            uint64_t track = as_track(as, bank, layer);
+            // The sender holds an ended equip clip under its name, so a second draw (switching weapons) arrives as
+            // the same name: it is told apart by its frame going back to the start.
+            float *last = p < 0 ? &ghost.frame[slot] : &ghost.piece[p].frame[slot];
+            const bool again = bank == 2 && exact && !strcmp(playing, name) && clip->frame + 1.f < *last;
+            *last = exact ? clip->frame : 0;
+            if (strcmp(playing, name) || again) {
+                uint64_t result, args[] = {as, (uintptr_t)as_name, bank, layer, 1};
                 strcpy(as_name->name, name);
                 if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
                 if (exact) {
                     char active[64] = {0};
                     if (!as_sequence(track, active, sizeof active) || strcmp(active, name)) {
-                        if (p < 0) LOG("[coop] CLIP MISS bank=%u %s\n", bank, name);
-                        if (bank < 2) {
-                            strcpy(as_name->name, fallback);
+                        if (p < 0) LOG("[coop] CLIP MISS bank=%u track=%u %s\n", bank, layer, name);
+                        if (bank < 2 && !layer) {
+                            // an upper clip the ghost lacks: the upper body follows the body's clip
+                            const bool body = bank == 1 && !strncmp(clips[0].name, "CoopClip_", 9);
+                            strcpy(as_name->name, body ? clips[0].name : fallback);
                             if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
-                        }
+                            if (body && (!as_sequence(track, active, sizeof active) || strcmp(active, clips[0].name))) {
+                                strcpy(as_name->name, fallback);  // (the body clip is missing too)
+                                if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
+                            }
+                        }  // (a hold pose the ghost lacks: track 1 follows track 0, below)
                     } else if (p < 0) {
-                        LOG("[coop] CLIP RX t=%.1f peer=%u bank=%u %s frame=%.2f\n", now_ms(), ghost.peer, bank,
-                            name, clip->frame);
+                        LOG("[coop] CLIP RX t=%.1f peer=%u bank=%u track=%u %s frame=%.2f\n", now_ms(), ghost.peer,
+                            bank, layer, name, clip->frame);
                     }
                 } else if (p < 0 && bank == 0) {
                     LOG("[coop] ANIM RX peer=%u state=%d %s\n", ghost.peer, anim ? anim : COOP_ANIM_IDLE, name);
                 }
                 strcpy(playing, name);
             }
-            if (exact) seek_clip(track, clip);
+            char active[64] = {0}, body[64] = {0};
+            if (layer && exact && as_sequence(track, active, sizeof active) && strcmp(active, name) &&
+                as_sequence(as_track(as, 1, 0), body, sizeof body) && body[0]) {
+                // the ghost lacks this hold pose: track 1 follows track 0's clip and frame, not a stale pose
+                if (strcmp(active, body)) {
+                    uint64_t result, args[] = {as, (uintptr_t)as_name, 1, 1, 1};
+                    strcpy(as_name->name, body);
+                    if (!call(c, "playAS", g_site.coop_play_as, args, 5, &result)) return;
+                }
+                seek_clip(track, &clips[0]);  // (only when track 0 plays the sender's body clip)
+            } else if (exact) seek_clip(track, clip);
         }
+        static unsigned ghost_diag;  // (SAVAGEWIND_COOP_DIAG) the ghost's own layers, next to the sender's ASDIAG
+        if (p < 0 && coop_diag() && ++ghost_diag % 240 == 0) { LOG("[coop] GHOST ASDIAG\n"); as_diag(as); }
     }
 }
 
@@ -503,6 +628,7 @@ static void forget_ghost(const char *why) {
     memset(ghost.piece, 0, sizeof ghost.piece);
     ghost.pending = 0;
     memset(&carried, 0, sizeof carried);
+    fx_forget();
 }
 
 static bool delete_actor(Cpu *c, uint64_t actor) {
@@ -605,6 +731,159 @@ static bool bone_pose(Cpu *c, uint64_t actor, unsigned bone, float out[12]) {
     return true;
 }
 
+// Ability effects Link's XLink plays, by the Player field that keeps the handle (1.9.0, read in the Player's calc
+// at 0x7000cd3564): Daruk's barrier while guarding ("Kago_Ready") and the hit it takes ("Kago_Shield"). Only these
+// keys are played on the ghost, whatever a peer sends.
+#define FX_PREFIX "Weapon_FX_"
+// (wire: the item's short name, Weapon_FX_<wire>; count: the hits left, Player+0x1cd4, that picks the key, 0 any;
+// loop: played again on the ghost whenever it ends while the item stays, else once per item)
+static const struct { unsigned handle; const char *wire, *key; unsigned count; bool loop; } fx_keys[] = {
+    {0x2380, "Ready", "Kago_Ready", 0, true}, {0x2350, "Shield", "Kago_Shield", 0, false},
+    {0x2360, "Count1", "Kago_ShieldCount_01", 1, false}, {0x2360, "Count2", "Kago_ShieldCount_02", 2, false},
+    {0x2360, "Count3", "Kago_ShieldCount_03", 3, false},
+};
+_Static_assert(sizeof fx_keys / sizeof *fx_keys < 8, "fx items are keyed link | (index + 1)");
+
+static int fx_index(const char *item) {  // Weapon_FX_<wire> -> its fx_keys entry, or -1
+    if (strncmp(item, FX_PREFIX, strlen(FX_PREFIX))) return -1;
+    for (unsigned f = 0; f < sizeof fx_keys / sizeof *fx_keys; f++)
+        if (!strcmp(item + strlen(FX_PREFIX), fx_keys[f].wire)) return (int)f;
+    return -1;
+}
+
+// (SAVAGEWIND_COOP_DIAG) Actors that appear within 10 m of Link, once each: finds what an ability or a skill spawns.
+// The keys of the effects an actor's ELink is playing now (1.9.0 xlink2: the actor's link at +0x568, its ELink
+// instance at +0x48; the instance lists its events at +0x8 (sead offset list: count +0x18, node offset +0x1c); an
+// event's asset call table at +0x30 starts with its key name). Up to max keys, joined by spaces into out.
+static unsigned xlink_keys(uint64_t actor, char *out, size_t size) {
+    uint64_t inst = read_ptr(actor + 0x568);
+    inst = inst ? read_ptr(inst + 0x48) : 0;
+    int32_t count = 0, offset = 0;
+    if (!size) return 0;
+    out[0] = 0;
+    if (!inst || !control_mem_peek(inst + 0x18, &count, 4) || !control_mem_peek(inst + 0x1c, &offset, 4) || count <= 0 ||
+        count > 4096 || offset < 0 || offset > 0x200 || (offset & 7))
+        return 0;
+    if (count > 64) count = 64;  // (the first 64 events)
+    unsigned n = 0;
+    uint64_t head = inst + 0x8, node = read_ptr(head + 8);
+    for (int i = 0; i < count && node && node != head; i++, node = read_ptr(node + 8)) {
+        uint64_t table = 0, text = 0;  // (packed resource data: the call table and its name are not 8-aligned)
+        if (!control_mem_peek(node - (int64_t)offset + 0x30, &table, 8) || table < GUEST_LO || table >= GUEST_HI ||
+            !control_mem_peek(table, &text, 8) || text < GUEST_LO || text >= GUEST_HI) continue;
+        char key[40];
+        if (!control_mem_peek(text, key, sizeof key) || !memchr(key, 0, sizeof key) || strchr(key, ' ')) continue;
+        size_t len = strlen(out);
+        if (len + strlen(key) + 2 >= size) break;
+        snprintf(out + len, size - len, "%s%s", len ? " " : "", key);
+        n++;
+    }
+    return n;
+}
+
+// (SAVAGEWIND_COOP_DIAG) The effects Link and his worn gear play, logged when they change.
+static void xlink_diag(uint64_t link) {
+    static char last[COOP_GEAR_SLOTS + 1][512];
+    char now[512];
+    for (int s = 0; s <= COOP_GEAR_SLOTS; s++) {
+        uint64_t a = s == COOP_GEAR_SLOTS ? link : worn.actor[s];
+        if (a && !(a & 7)) xlink_keys(a, now, sizeof now); else now[0] = 0;  // (an fx item: link | n)
+        if (!strcmp(now, last[s])) continue;
+        strcpy(last[s], now);
+        LOG("[coop] XLINK %s: %s\n", s == COOP_GEAR_SLOTS ? "Link" : worn.name[s], now[0] ? now : "-");
+    }
+}
+
+static void actor_diag(uint64_t link, const float l[12]) {
+    static uint64_t known[512];
+    static unsigned nknown;
+    static uint64_t said;
+    if (said != link) LOG("[coop] LINK @%#llx\n", (unsigned long long)(said = link));
+    uint64_t creator = read_ptr(g_site.coop_actor_creator), sentinel = creator + 0x38;
+    uint32_t meta[2];
+    if (!creator || !control_mem_peek(sentinel + 0x10, meta, sizeof meta) || meta[0] > 20000 || meta[1] > 0x2000 ||
+        (meta[1] & 7)) return;
+    uint64_t node = read_ptr(sentinel + 8);
+    for (unsigned i = 0; i < meta[0] && node && node != sentinel; i++, node = read_ptr(node + 8)) {
+        uint64_t a = node - meta[1];
+        char name[48];
+        float w[12];
+        if (a == link || !control_mem_peek(a + 0x1c, name, sizeof name) || !memchr(name, 0, sizeof name) || !pose(a, w))
+            continue;
+        static unsigned tick;
+        if (strstr(name, "Goron_HeroSoul") && ++tick % 30 == 0) {
+            uint64_t as = read_ptr(a + 0x560);
+            char seq[48] = "-";
+            if (as) as_sequence(as_track(as, 0, 0), seq, sizeof seq);
+            LOG("[coop] SOUL %s at=(%.2f,%.2f,%.2f) calc=%d as=%s\n", name, w[3] - l[3], w[7] - l[7], w[11] - l[11],
+                actor_calc(a), seq);
+        }
+        if (distance((float[]){l[3], l[7], l[11]}, (float[]){w[3], w[7], w[11]}) > 10.f && !strstr(name, "HeroSoul"))
+            continue;
+        unsigned k = 0;
+        while (k < nknown && known[k] != a) k++;
+        if (k < nknown) continue;
+        if (nknown < sizeof known / sizeof *known) known[nknown++] = a;
+        LOG("[coop] NEAR t=%.1f %s @%#llx at=(%.2f,%.2f,%.2f)\n", now_ms(), name, (unsigned long long)a, w[3] - l[3], w[7] - l[7], w[11] - l[11]);
+    }
+}
+
+// Effects Link's XLink plays (the spin attack, a charge level) go to the free slots as items "Weapon_XL<key>", and
+// the ghost's XLink (Link's) plays them. Ambient keys every actor plays stay out; Daruk's and Urbosa's keys go their
+// own way (fx_keys, the spirit copy). Of a weapon's own keys only a blade's trail ("Blur_Default", as
+// Weapon_X<slot>) is sent, and played only on a CoopB_ blade (real_blade): on a monk-class copy the trail crashed
+// the game's effect update (1.9.0, read at 0x8).
+#define XFX_PREFIX "Weapon_X"
+// Only keys seen played safely on the ghost (a monk-class actor with Link's effect users) are sent or played:
+// another of Link's keys may expect the Player's own state, as the sword trail expected a weapon's.
+static bool mirrored_key(const char *key) {
+    static const char *const keys[] = {"ChargeLvUp", "Kaitengiri_1", "Kaitengiri_2", "Kaitengiri_3", "ParashawlGlide",
+                                       "FallLand", "Kago_Wind", "Kago_Heal"};  // (Revali's Gale, Mipha's Grace)
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++)
+        if (!strcmp(key, keys[i])) return true;
+    return false;
+}
+
+static bool blade_name(const char *weapon) {  // a sword, two-handed sword or spear: one with a trail
+    return !strncmp(weapon, "Weapon_Sword_", 13) || !strncmp(weapon, "Weapon_Lsword_", 14) ||
+           !strncmp(weapon, "Weapon_Spear_", 13);
+}
+
+_Static_assert(COOP_GEAR_SLOTS <= 10, "Weapon_X<slot>: one digit");
+
+static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear gear[COOP_GEAR_SLOTS]) {
+    struct { uint64_t key; char name[COOP_GEAR_NAME]; } fx[COOP_GEAR_SLOTS];
+    unsigned nfx = 0;
+    for (int t = -1; t < COOP_GEAR_SLOTS && nfx < COOP_GEAR_SLOTS; t++) {  // (t >= 0: a blade's trail, slot t)
+        uint64_t a = t < 0 ? link : next[t];
+        if (!a || (a & 7) || (t >= 0 && !blade_name(gear[t].name))) continue;  // (only a blade's trail is sent)
+        char keys[512];
+        xlink_keys(a, keys, sizeof keys);
+        for (char *k = keys, *end; *k && nfx < COOP_GEAR_SLOTS; k = end) {
+            end = k + strcspn(k, " ");
+            if (*end) *end++ = 0;
+            if (t < 0 ? !mirrored_key(k) : strcmp(k, "Blur_Default")) continue;
+            snprintf(fx[nfx].name, sizeof fx[nfx].name, XFX_PREFIX "%c%s", t < 0 ? 'L' : '0' + t, k);
+            bool twice = false;  // (the same key on the same actor)
+            for (unsigned f = 0; f < nfx; f++) twice |= !strcmp(fx[f].name, fx[nfx].name);
+            if (twice) continue;
+            uint64_t h = 14695981039346656037ull;  // (FNV-1a of the item: a key no actor or fx_keys item has)
+            for (const char *p = fx[nfx].name; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+            fx[nfx++].key = h | 7;
+        }
+    }
+    for (int pass = 0; pass < 2; pass++)  // (an item keeps its slot, new ones take the free slots)
+        for (unsigned f = 0; f < nfx; f++)
+            for (int s = COOP_GEAR_SLOTS - 1; fx[f].key && s >= 0; s--)  // (from the top: gear takes the low ones)
+                if (!next[s] && (pass || worn.actor[s] == fx[f].key)) {
+                    next[s] = fx[f].key;
+                    memset(&gear[s], 0, sizeof gear[s]);
+                    strcpy(gear[s].name, fx[f].name);
+                    for (int k = 0; k < 12; k += 5) gear[s].m[k] = 1;  // (identity: at Link)
+                    fx[f].key = 0;
+                }
+}
+
 static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
     uint64_t creator = read_ptr(g_site.coop_actor_creator), sentinel = creator + 0x38;
     uint32_t meta[2];
@@ -616,17 +895,50 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
     uint64_t node = read_ptr(sentinel + 8);
     for (unsigned i = 0; i < meta[0] && node && node != sentinel && n < MAX; i++, node = read_ptr(node + 8)) {
         uint64_t a = node - meta[1];
-        char name[COOP_GEAR_NAME];
+        char name[COOP_GEAR_NAME], full[40];
         float w[12];
-        if (a == link || !control_mem_peek(a + 0x1c, name, sizeof name) || memcmp(name, "Weapon_", 7) ||
-            !memchr(name, 0, sizeof name) || !actor_calc(a) || !pose(a, w)) continue;
+        if (a == link || !control_mem_peek(a + 0x1c, full, sizeof full) || !memchr(full, 0, sizeof full)) continue;
+        // A champion's ability (Daruk's Protection, Urbosa's Fury...) is its spirit Dm_Npc_<X>_HeroSoul_Kago, which
+        // the game parks far away and brings to Link while it shows: near Link it goes as Weapon_Kago_<X>, and the
+        // ghost's copy (CoopW_Kago_<X>: the spirit's model, effects and sounds, no AI) stands where it stands.
+        const char *soul = !strncmp(full, "Dm_Npc_", 7) ? strstr(full, "_HeroSoul_Kago") : NULL;
+        if (soul && !soul[14] && soul - full - 7 > 0 && soul - full - 7 <= 8 && actor_calc(a) && pose(a, w)) {
+            relative(l, w, seen[n].g.m);
+            const float *r = seen[n].g.m;
+            if (fabsf(r[3]) > 2.5f || fabsf(r[7]) > 2.5f || fabsf(r[11]) > 2.5f) continue;
+            snprintf(seen[n].g.name, sizeof seen[n].g.name, "Weapon_Kago_%.*s", (int)(soul - full - 7), full + 7);
+            seen[n].g.bone = 0;
+            memset(seen[n].g.grip, 0, sizeof seen[n].g.grip);
+            seen[n++].actor = a;
+            continue;
+        }
+        // The paraglider is its own actor while it is open (PlayerStole2): it goes as Weapon_PlayerStole2, and the
+        // ghost's copy (CoopW_PlayerStole2: its model playing its "Open", no AI) stands where it stands.
+        if (!strcmp(full, "PlayerStole2") && actor_calc(a) && pose(a, w)) {
+            relative(l, w, seen[n].g.m);
+            const float *r = seen[n].g.m;
+            if (fabsf(r[3]) > 3.5f || fabsf(r[7]) > 3.5f || fabsf(r[11]) > 3.5f) continue;  // (the wire reach is 4 m)
+            strcpy(seen[n].g.name, "Weapon_PlayerStole2");
+            seen[n].g.bone = 0;
+            memset(seen[n].g.grip, 0, sizeof seen[n].g.grip);
+            seen[n++].actor = a;
+            continue;
+        }
+        if (memcmp(full, "Weapon_", 7) || !memchr(full, 0, sizeof name) || !actor_calc(a) || !pose(a, w)) continue;
+        memcpy(name, full, sizeof name);
         relative(l, w, seen[n].g.m);
         const uint64_t bind = read_ptr(a + 0x4d0), block = read_ptr(a + 0x938);
         const uint64_t owner = block ? read_ptr(block + 0x48) : 0;
         const float *r = seen[n].g.m;
         // shortcut: sheaths/quivers lack the weapon owner link; resolve their model-bind parent before supporting nearby accessory wearers.
         bool accessory = !strncmp(name, "Weapon_Quiver_", 14) || strstr(name, "sheath_") || strstr(name, "Sheath_");
-        if (!bind || (owner != link && (!accessory || hypotf(r[3], r[11]) > 1.2f || r[7] < -0.5f || r[7] > 2.5f)))
+        // A thrown weapon has no bind while it flies but is still Link's: it is sent where it is (no joint), so the
+        // ghost's copy flies too. (unverified in game: whether the owner link survives the throw)
+        // (within the gear reach the wire carries: farther it would go as "-", deleting and respawning the copy)
+        const bool thrown = !bind && owner == link && fabsf(r[3]) < COOP_GEAR_REACH - 0.1f &&
+                            fabsf(r[7]) < COOP_GEAR_REACH - 0.1f && fabsf(r[11]) < COOP_GEAR_REACH - 0.1f;
+        if ((!bind && !thrown) ||
+            (bind && owner != link && (!accessory || hypotf(r[3], r[11]) > 1.2f || r[7] < -0.5f || r[7] > 2.5f)))
             continue;
         seen[n].g.bone = 0;
         memset(seen[n].g.grip, 0, sizeof seen[n].g.grip);
@@ -646,6 +958,20 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
                 // The game's own grip: the weapon rides this joint at this offset (no timing in it).
                 memcpy(seen[n].g.grip, offset, sizeof offset);
                 seen[n].g.bone = grip_bones[j].index;
+                // ...but a hand joint (Weapon_R/L) is posed by the equip bank, whose held last frame the ghost does
+                // not keep: there the copy ends up 6-21 cm and 35-50 degrees off. The wrist follows the body and
+                // upper clips the ghost does mirror, so a hand item is sent measured against the wrist instead.
+                const unsigned at_bone = grip_bones[j].wrist ? grip_bones[j].wrist : grip_bones[j].index;
+                float jb[12], measured[12];
+                if (bone_pose(c, link, at_bone, jb)) {
+                    relative(jb, w, measured);
+                    bool sane = true;
+                    for (int k = 0; k < 12; k++) sane = sane && isfinite(measured[k]);
+                    if (sane && hypotf(hypotf(measured[3], measured[7]), measured[11]) < 1.f) {
+                        memcpy(seen[n].g.grip, measured, sizeof measured);
+                        seen[n].g.bone = at_bone;
+                    }
+                }
                 static bool told;
                 uint32_t f518 = 0, f520 = 0;
                 if (!told && grip_bones[j].wrist && control_mem_peek(a + 0x518, &f518, 4) && control_mem_peek(a + 0x520, &f520, 4)) {
@@ -662,15 +988,33 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
         memcpy(seen[n].g.name, name, sizeof name);
         seen[n++].actor = a;
     }
+    // Effects Link's own XLink plays for an ability (no actor): each kept as a handle {event, id} in the Player. An
+    // alive one goes as an item "Weapon_FX_<key>" at Link, and the ghost's XLink plays the same key.
+    for (unsigned f = 0; g_site.coop_xlink_emit && f < sizeof fx_keys / sizeof *fx_keys && n < MAX; f++) {
+        uint64_t event = read_ptr(link + fx_keys[f].handle);
+        uint32_t want = 0, id = 1;
+        uint32_t count = 0;
+        if (!event || !control_mem_peek(link + fx_keys[f].handle + 8, &want, 4) || !want ||
+            !control_mem_peek(event + 0x20, &id, 4) || id != want) continue;
+        if (fx_keys[f].count && (!control_mem_peek(link + 0x1cd4, &count, 4) || count != fx_keys[f].count)) continue;
+        memset(&seen[n], 0, sizeof seen[n]);
+        snprintf(seen[n].g.name, sizeof seen[n].g.name, FX_PREFIX "%s", fx_keys[f].wire);
+        for (int k = 0; k < 12; k += 5) seen[n].g.m[k] = 1;  // (identity: at Link)
+        seen[n++].actor = link | (f + 1);  // (a key no actor has, so the item keeps its slot)
+    }
     // An actor keeps its slot while it stays on Link; new ones take the free slots.
     uint64_t next[COOP_GEAR_SLOTS] = {0};
     CoopGear gear[COOP_GEAR_SLOTS] = {0};
     for (unsigned k = 0; k < n; k++)
         for (int s = 0; s < COOP_GEAR_SLOTS; s++)
             if (seen[k].actor && worn.actor[s] == seen[k].actor) { next[s] = seen[k].actor; gear[s] = seen[k].g; seen[k].actor = 0; }
-    for (unsigned k = 0; k < n; k++)
-        for (int s = 0; seen[k].actor && s < COOP_GEAR_SLOTS; s++)
-            if (!next[s]) { next[s] = seen[k].actor; gear[s] = seen[k].g; seen[k].actor = 0; }
+    for (int pass = 0; pass < 2; pass++)  // (a new item takes first a slot no effect item held: that one keeps playing)
+        for (unsigned k = 0; k < n; k++)
+            for (int s = 0; seen[k].actor && s < COOP_GEAR_SLOTS; s++)
+                if (!next[s] && (pass || (worn.actor[s] & 7) != 7)) {
+                    next[s] = seen[k].actor; gear[s] = seen[k].g; seen[k].actor = 0;
+                }
+    mirror_keys(link, next, gear);
     for (int s = 0; s < COOP_GEAR_SLOTS; s++) {
         const float *r = gear[s].m, *was = worn.logged[s];
         if (strcmp(worn.name[s], gear[s].name) ||
@@ -685,9 +1029,18 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
     coop_net_set_gear(gear);
 }
 
+// A blade the ghost holds is CoopB_<x> (SAVAGEWIND_COOP_COPYBLADE: the old CoopW_<x>): the weapon's own actor class and
+// effects without its physics (tools/coop_ghost_assets.py blade_pack), not the monk-class copy: only a weapon actor
+// can play its trail (Blur_Default), which crashed on a copy; the game's own Weapon_<x> fell to the ground.
+static bool real_blade(const char *weapon) {
+    static int on = -1;
+    if (on < 0) on = getenv("SAVAGEWIND_COOP_COPYBLADE") == NULL;
+    return on && blade_name(weapon);
+}
+
 static const char *gear_actor(const char *weapon) {  // Weapon_Sword_001 -> CoopW_Sword_001
     static char name[COOP_GEAR_NAME];
-    snprintf(name, sizeof name, "CoopW%s", weapon + 6);
+    snprintf(name, sizeof name, real_blade(weapon) ? "CoopB%s" : "CoopW%s", weapon + 6);  // (B: no physics)
     return name;
 }
 
@@ -767,6 +1120,90 @@ static bool delete_gear(Cpu *c) {
     return true;
 }
 
+// Effects the ghost's own XLink plays for an item (Daruk's barrier): a handle {event, id} per slot, in guest memory.
+// fx_next: the update before which a slot's key is not asked again; fx_done: a one-shot key already played.
+static uint64_t fx_handle[COOP_GEAR_SLOTS], fx_next[COOP_GEAR_SLOTS], fx_key, fx_lightning, fx_once_handle, fx_once_key;
+static bool fx_done[COOP_GEAR_SLOTS];
+static uint64_t fx_owner[COOP_GEAR_SLOTS];  // the actor a slot's effect plays on, when that is a held blade
+
+static bool fx_alive(int s) {
+    uint64_t event = fx_handle[s] ? read_ptr(fx_handle[s]) : 0;
+    uint32_t want = 0, id = 1;
+    return event && control_mem_peek(fx_handle[s] + 8, &want, 4) && want && control_mem_peek(event + 0x20, &id, 4) &&
+           id == want;
+}
+
+static void fx_clear(int s) {  // (the slot's handle reads dead until the next emit fills it)
+    static const uint8_t zero[16];
+    if (fx_handle[s]) control_mem_poke(fx_handle[s], zero, sizeof zero);
+    fx_next[s] = 0;
+    fx_done[s] = false;
+    fx_owner[s] = 0;
+}
+
+static void fx_forget(void) {  // the ghost is gone, and its effects with it
+    for (int s = 0; s < COOP_GEAR_SLOTS; s++) fx_clear(s);
+    fx_lightning = 0;
+}
+
+static void fx_drop(void) {  // guest memory is reset: the buffers go with it
+    memset(fx_handle, 0, sizeof fx_handle);
+    memset(fx_next, 0, sizeof fx_next);
+    memset(fx_done, 0, sizeof fx_done);
+    memset(fx_owner, 0, sizeof fx_owner);
+    fx_key = fx_lightning = fx_once_handle = fx_once_key = 0;
+}
+
+static bool fx_emit_on(Cpu *c, int s, uint64_t actor, const char *key) {
+    if (!g_site.coop_xlink_emit || !actor) return true;
+    if (!fx_handle[s]) fx_handle[s] = (uintptr_t)hle_alloc(16);
+    if (!fx_key) fx_key = (uintptr_t)hle_alloc(32);
+    if (!fx_handle[s] || !fx_key || strlen(key) >= 32) return true;
+    control_mem_poke(fx_key, key, strlen(key) + 1);
+    fx_clear(s);
+    uint64_t result, args[9] = {actor, fx_key, 0, 0, 0, 0, 0, 0, fx_handle[s]};  // (x8: the handle out)
+    if (!call(c, NULL, g_site.coop_xlink_emit, args, 9, &result)) return false;
+    fx_owner[s] = actor == ghost.actor ? 0 : actor;
+    static uint64_t told;
+    if (told++ < 8) LOG("[coop] FX slot=%d %s alive=%d\n", s, key, fx_alive(s));
+    return true;
+}
+
+// A one-shot effect and its sound on the ghost (Urbosa's Fury: "Kago_Lightning", played once as her spirit reaches
+// Link, as the Player does at 0x7000cdde1c), with throwaway handles.
+static bool fx_once(Cpu *c, const char *key) {
+    if (!g_site.coop_xlink_emit || !ghost.actor) return true;
+    if (!fx_once_handle) fx_once_handle = (uintptr_t)hle_alloc(64);
+    if (!fx_once_key) fx_once_key = (uintptr_t)hle_alloc(32);
+    if (!fx_once_handle || !fx_once_key || strlen(key) >= 32) return true;
+    control_mem_poke(fx_once_key, key, strlen(key) + 1);
+    uint64_t result, args[9] = {ghost.actor, fx_once_key, 0, 0, 0, 0, 0, 0, fx_once_handle};
+    if (!call(c, NULL, g_site.coop_xlink_emit, args, 9, &result)) return false;
+    args[8] = fx_once_handle + 32;
+    if (g_site.coop_slink_emit && !call(c, NULL, g_site.coop_slink_emit, args, 9, &result)) return false;
+    LOG("[coop] FX once %s\n", key);
+    return true;
+}
+
+static bool fx_emit(Cpu *c, int s, const char *key) { return fx_emit_on(c, s, ghost.actor, key); }
+
+static bool fx_kill(Cpu *c, int s) {
+    uint64_t result, args[] = {fx_handle[s]};
+    if (g_site.coop_xlink_kill && fx_alive(s) && !call(c, NULL, g_site.coop_xlink_kill, args, 1, &result)) return false;
+    fx_clear(s);
+    return true;
+}
+
+// A held blade goes: its trail first (kill: the blade is still alive; else only forgotten, the game deleted it).
+static bool fx_release(Cpu *c, uint64_t actor, bool kill) {
+    for (int f = 0; actor && f < COOP_GEAR_SLOTS; f++)
+        if (fx_owner[f] == actor) {
+            if (kill && !fx_kill(c, f)) return false;
+            if (!kill) fx_clear(f);  // (the handle is ours: zeroed, it reads dead)
+        }
+    return true;
+}
+
 // The ghost's weapons, each update while it is alive and placed at g.
 static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, const float g[12],
                        const CoopGear in[COOP_GEAR_SLOTS]) {
@@ -778,18 +1215,52 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
         // (a woken actor reaches Calc a few updates later)
         if (sl->actor && frame > sl->woke + 30 && !is_named(sl->actor, link, gear_actor(sl->name))) {
             LOG("[coop] GEAR LOST slot=%d %s\n", s, gear_actor(sl->name));
+            fx_release(c, sl->actor, false);
             sl->actor = 0;
             sl->off = true;
         }
         if (strcmp(sl->name, in[s].name)) {
             unbind_gear(sl->actor, s);
-            if (sl->actor && !delete_actor(c, sl->actor)) return;
+            if (!fx_release(c, sl->actor, true) || (sl->actor && !delete_actor(c, sl->actor))) return;
             LOG("[coop] GEAR RX peer=%u slot=%d %s -> %s\n", ghost.peer, s, sl->name[0] ? sl->name : "-",
                 in[s].name[0] ? in[s].name : "-");
+            if ((fx_index(sl->name) >= 0 || !strncmp(sl->name, XFX_PREFIX, strlen(XFX_PREFIX))) && !fx_kill(c, s)) return;
             sl->actor = 0;
             sl->bone = sl->strays = 0;
-            sl->off = sl->nobind = false;
+            sl->off = sl->nobind = sl->loose = false;
             memcpy(sl->name, in[s].name, sizeof sl->name);
+            if (!strcmp(sl->name, "Weapon_Kago_Gerudo") && frame >= fx_lightning) {  // (once a fury, 3 s apart)
+                fx_lightning = frame + 180;
+                if (!fx_once(c, "Kago_Lightning")) return;
+            }
+        }
+        int fx = fx_index(sl->name);
+        if (fx >= 0) {  // an ability effect on the ghost: a looping one is emitted again whenever it ends
+            if (!fx_done[s] && !fx_alive(s) && frame >= fx_next[s]) {
+                if (!fx_emit(c, s, fx_keys[fx].key)) return;
+                fx_next[s] = frame + 15;  // (a key the ghost lacks is not asked again every frame)
+                fx_done[s] = !fx_keys[fx].loop;
+            }
+            continue;
+        }
+        if (!strncmp(sl->name, FX_PREFIX, strlen(FX_PREFIX))) continue;  // (an effect this build does not play)
+        if (!strncmp(sl->name, XFX_PREFIX, strlen(XFX_PREFIX))) {  // a key on the ghost or a weapon copy, played once
+            char t = sl->name[strlen(XFX_PREFIX)];
+            const char *key = sl->name + strlen(XFX_PREFIX) + 1;
+            int w = t - '0';  // (a blade's trail plays only on the game's own weapon actor: real_blade)
+            uint64_t on = t == 'L' && mirrored_key(key) ? ghost.actor
+                          // (slot w as it is this update: one not yet updated, w > s, waits for the next)
+                          : w >= 0 && w < COOP_GEAR_SLOTS && w != s && !strcmp(key, "Blur_Default") &&
+                                    !strcmp(carried.slot[w].name, in[w].name) && carried.pending != (unsigned)w + 1 &&
+                                    real_blade(carried.slot[w].name) && frame > carried.slot[w].woke
+                              ? carried.slot[w].actor
+                              : 0;
+            if (!fx_done[s] && on && frame >= fx_next[s]) {
+                if (!fx_emit_on(c, s, on, key)) return;
+                fx_done[s] = true;
+                fx_next[s] = frame + 15;  // (a slot flickering between keys is not emitted every frame)
+            }
+            continue;
         }
         if (sl->actor && frame > sl->woke) {
             float at[12], bone[12], wrist[12], put[12];
@@ -823,8 +1294,41 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             }
             if (engine) continue;
             unbind_gear(sl->actor, s);
-            if (joint) compose(bone, in[s].grip, at);
-            else compose(g, in[s].m, at);
+            float real[12];
+            compose(g, in[s].m, real);  // where the sender's weapon is, on the ghost's body
+            if (joint) {
+                compose(bone, in[s].grip, at);
+                // The joint keeps the weapon in the ghost's hand; when the ghost's pose differs from the sender's
+                // (a layer it does not mirror), that hand is somewhere else: then show the weapon where it really is.
+                const float off = distance((float[]){at[3], at[7], at[11]}, (float[]){real[3], real[7], real[11]});
+                float tr = 0;  // trace of Ra^T Rr, each column normalised (a scaled joint or copy keeps its angle)
+                for (int k = 0; k < 3; k++) {
+                    const float na = sqrtf(at[k] * at[k] + at[4 + k] * at[4 + k] + at[8 + k] * at[8 + k]);
+                    const float nr = sqrtf(real[k] * real[k] + real[4 + k] * real[4 + k] + real[8 + k] * real[8 + k]);
+                    if (na > 1e-6f && nr > 1e-6f)
+                        tr += (at[k] * real[k] + at[4 + k] * real[4 + k] + at[8 + k] * real[8 + k]) / (na * nr);
+                }
+                const float turn = acosf(fminf(1.f, fmaxf(-1.f, (tr - 1.f) / 2.f))) * 57.2957795f;
+                grip_stat(GS_VS_REAL, off + turn / 100.f);  // (m + degrees / 100)
+                static uint64_t told_mat[COOP_GEAR_SLOTS];
+                if (coop_diag() && frame - told_mat[s] > 300) {  // (diagnostic) the grip that would match the sender
+                    told_mat[s] = frame;
+                    float need[12];
+                    relative(bone, real, need);
+                    LOG("[coop] GRIPMAT slot=%d %s bone=%u off=%.3f turn=%.1f grip=(%.3f %.3f %.3f %.3f|%.3f %.3f %.3f %.3f|%.3f %.3f %.3f %.3f) "
+                        "need=(%.3f %.3f %.3f %.3f|%.3f %.3f %.3f %.3f|%.3f %.3f %.3f %.3f)\n", s, sl->name, want, off, turn,
+                        in[s].grip[0], in[s].grip[1], in[s].grip[2], in[s].grip[3], in[s].grip[4], in[s].grip[5],
+                        in[s].grip[6], in[s].grip[7], in[s].grip[8], in[s].grip[9], in[s].grip[10], in[s].grip[11],
+                        need[0], need[1], need[2], need[3], need[4], need[5], need[6], need[7], need[8], need[9], need[10],
+                        need[11]);
+                }
+                // hysteresis: leave the hand at 25 cm, come back under 15 cm
+                sl->loose = sl->loose ? off > 0.15f : off > 0.25f;  // (the turn is taken from the sender below)
+                if (sl->loose) memcpy(at, real, sizeof at);
+                else  // in the ghost's hand (or on its back), turned the way the sender's weapon is turned: even with
+                    for (int k = 0; k < 12; k++)  // the same clips the ghost's wrist differs by up to ~50 degrees
+                        if (k % 4 != 3) at[k] = real[k];  // (the game's own arm control: shield arm, IK)
+            } else memcpy(at, real, sizeof at);
             control_mem_poke(sl->actor + 0x398, at, sizeof at);
             memcpy(sl->put, at, sizeof at);
         } else if (!sl->actor && sl->name[0] && !sl->off && request_slot < 0) request_slot = s;
@@ -945,10 +1449,15 @@ static void net_update(Cpu *c) {
     if (anim_bridge) {
         uint64_t as = read_ptr(link + 0x560);
         clips[0] = local_clip(as_track(as, 0, 0));
+        // Upper track 1 overrides track 0 whenever it plays: bow aim/fire, and the weapon hold poses (WaitUpper,
+        // MoveUpper, WaitAttentionUpper... with a one-handed weapon drawn; measured in 1.9.0 with ASDIAG).
         clips[1] = local_clip(as_track(as, 1, 1));
-        if (strncmp(clips[1].name, "CoopClip_Bow", 12) && strncmp(clips[1].name, "CoopClip_SquatBow", 17))
+        // (a body action on track 0 - swing, guard, equip, jump - wins over a hold pose still on track 1)
+        if (!clips[1].name[0] || (!upper_override(clips[1].name) && !locomotion_clip(clips[0].name)))
             clips[1] = local_clip(as_track(as, 1, 0));
-        clips[2] = local_clip(as_track(as, 2, 0));
+        clips[2] = equip_clip(as_track(as, 2, 0));
+        static unsigned diag_tick;
+        if (coop_diag() && ++diag_tick % 120 == 0) as_diag(as);
         for (unsigned i = 0; i < COOP_CLIP_LAYERS; i++) {
             if (!strcmp(gait.last_clip[i], clips[i].name)) continue;
             if (clips[i].name[0]) LOG("[coop] CLIP TX t=%.1f bank=%u %s frame=%.2f\n", now_ms(), i,
@@ -956,6 +1465,7 @@ static void net_update(Cpu *c) {
             strcpy(gait.last_clip[i], clips[i].name);
         }
         scan_gear(c, link, m);
+        if (coop_diag()) actor_diag(link, m), xlink_diag(link);
     }
     coop_net_push(m, anim, clips);
     uint64_t creator = read_ptr(g_site.coop_actor_creator);
@@ -1051,7 +1561,7 @@ static void net_update(Cpu *c) {
         carry_gear(c, creator, frame, link, want, remote.gear);
     }
     if (ghost.updates % GRIP_EVERY == 0 && (grip_stats.n[GS_JOINT] || grip_stats.n[GS_TX_HAND])) {
-        static const char *const kind[GS_KINDS] = {"joint", "hand", "tx_hand", "back"};
+        static const char *const kind[GS_KINDS] = {"joint", "hand", "tx_hand", "back", "vs_real"};
         char line[256];
         int len = 0;
         for (int k = 0; k < GS_KINDS; k++)

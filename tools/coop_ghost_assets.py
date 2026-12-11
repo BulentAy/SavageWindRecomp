@@ -445,6 +445,19 @@ def single_clip(aslist, clip):
     return anim.write()
 
 
+# The player sequences the ghost mirrors; runtime/hle/coop.c mirrored_sequence() keeps the same lists.
+MIRRORED_PREFIXES = ('Cut', 'Guard', 'Bow', 'WeaponEquip', 'ItemEquip', 'WeaponThrow', 'Squat', 'Damage',
+                     'LandDamage', 'Surfing', 'ParaEquip', 'ParashawlGlide', 'Climb', 'Swim', 'Slide', 'SlippingDown',
+                     'Wall', 'Ladder', 'StaminaOut', 'Step', 'BackJump')
+MIRRORED_NAMES = ('Wait', 'Move', 'Turn', 'Jump', 'Fall', 'Land', 'MoveAttention', 'WaitAttention', 'TurnAttention',
+                  'MoveUpper', 'WaitUpper', 'MoveAttentionUpper', 'WaitAttentionUpper', 'MoveUnsteadyUpper',
+                  'FrontRoll', 'Brake', 'WaitUnsteady', 'WaitDamage', 'JumpStagger')
+
+
+def mirrored(seq):
+    return seq in MIRRORED_NAMES or seq.startswith(MIRRORED_PREFIXES)
+
+
 def player_clips(files):
     clips = {}
     player = Aamp(files['Actor/ASList/Player.baslist'])
@@ -452,11 +465,7 @@ def player_clips(files):
     for _, params in defines[2]:
         entry = {p[0]: p[2] for p in params}
         seq = entry[crc('Name')]
-        if (seq not in ('Wait', 'Move', 'Turn', 'Jump', 'Fall', 'Land', 'MoveAttention', 'WaitAttention',
-                        'TurnAttention', 'BackJump', 'BackJumpLand', 'Step', 'StepLand')
-                and not seq.startswith(('Cut', 'Guard', 'Bow', 'WeaponEquip', 'ItemEquip'))
-                and seq not in ('MoveUpper', 'WaitUpper', 'MoveAttentionUpper', 'WaitAttentionUpper',
-                                'MoveUnsteadyUpper', 'SquatMoveUpper', 'SquatWaitUpper', 'SquatBowTurn', 'SquatBowWait')):
+        if not mirrored(seq):
             continue
         resource = Aamp(files['Actor/AS/%s.bas' % entry[crc('Filename')]])
         elements = next(l for l in resource.root[1] if l[0] == crc('Elements'))
@@ -473,10 +482,11 @@ def apply_combat_targets(model, targets):
     model.root[1].append([targets[0], targets[1][:3], targets[2]])
 
 
-def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None, targets=None):
+def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None, targets=None, keep=(), set_users=None):
     """The new pack's files and, for each file new to the game, (path, the game file whose size entry it starts
     from, that file's length, the new length). With anim = (ASList name, its files) the actor plays those
-    sequences instead of a list derived from look's (a worn piece)."""
+    sequences instead of a list derived from look's (a worn piece). keep: DUMMY users taken from look instead
+    (a champion's spirit keeps its effects and sounds)."""
     files = {n: (n, d, a) for n, d, a in sarc_read(look)}
     files.update({n: (n, d, a) for n, d, a in sarc_read(donor)})  # the monk's resources win on a shared path
     links = [n for n in files if n.startswith('Actor/ActorLink/')]
@@ -494,7 +504,11 @@ def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None, targets
             raise ValueError('ActorLink: %s missing from %s' % (key, look_name))
         users[key][2] = theirs[key][2]
     for key in DUMMY:
-        users[key][2] = 'Dummy'
+        if key in keep and (key not in theirs or theirs[key][1] != users[key][1]):
+            raise ValueError('ActorLink: %s missing from %s' % (key, look_name))
+        users[key][2] = theirs[key][2] if key in keep else 'Dummy'
+    for key, value in (set_users or {}).items():
+        users[key][2] = value
     model_size = []
     if targets is not None:
         src = 'Actor/ModelList/%s.bmodellist' % users['ModelUser'][2]
@@ -542,7 +556,7 @@ def build_pack(donor, look, name, look_name=LOOK, anim=None, clips=None, targets
     return out + recordings + [gp_out], derived + [gp_size] + model_size
 
 
-def build_actor_info(info, name, look_name=LOOK):
+def build_actor_info(info, name, look_name=LOOK, links_from=None):
     actors, hashes = info['Actors'], info['Hashes']
     by_name = {a['name']: a for a in actors}
     if name in by_name:
@@ -554,7 +568,11 @@ def build_actor_info(info, name, look_name=LOOK):
         if k in look:
             entry[k] = look[k]
     entry['name'] = name
-    entry['instSize'] = INST_SIZE
+    for k in ACTOR_LINKS:  # (the game takes an actor's effect/sound users from here, not from its ActorLink)
+        if links_from and k in by_name.get(links_from, {}):
+            entry[k] = by_name[links_from][k]
+    # (an actor that keeps another's effect and sound users needs that actor's heap for them)
+    entry['instSize'] = max(INST_SIZE, by_name.get(links_from, {}).get('instSize', 0) if links_from else 0)
     entry['traverseDist'] = TRAVERSE_DIST
     if [h & 0xFFFFFFFF for h in hashes] != sorted(h & 0xFFFFFFFF for h in hashes) or len(hashes) != len(actors):
         raise ValueError('ActorInfo: Hashes not sorted alongside Actors')
@@ -584,6 +602,95 @@ def weapon_anim(files, weapon, name, ghost_anim):
     return (name, [new]), [(new[0], src, len(files[src][1]), len(new[1]))]
 
 
+STILL = GEAR_PREFIX + 'Still'  # the sequences of a weapon copy without a list of its own
+STILL_CLIP = 'Face_Default'     # a clip of Link's face bones only
+
+
+def still_list(anim, name, derived):
+    """(STILL, its files) and their size entries: the ghost's list with one sequence, the monk AI's "Wait", playing a
+    clip that moves no bone a weapon has. A weapon copy playing Link's body clips moves any bone named like Link's:
+    the tree branch's Skl_Root took Link's root motion and stood in the ground beside the ghost."""
+    src = next(f for f in anim[1] if f[0] == 'Actor/ASList/%s.baslist' % name)
+    clip = next(f for f in anim[1] if f[0].startswith('Actor/AS/%s_' % name))
+    aslist = Aamp(src[1])
+    defines = next(l for l in aslist.root[1] if l[0] == crc('ASDefines'))
+    defines[2] = []
+    add_sequence(aslist, 'Wait', STILL + '_Wait')
+    files = [('Actor/ASList/%s.baslist' % STILL, aslist.write(), src[2]),
+             ('Actor/AS/%s_Wait.bas' % STILL, single_clip(aslist, STILL_CLIP), clip[2])]
+    game = {rel: (game_src, was) for rel, game_src, was, _ in derived}  # (sized from the game file they came from)
+    sizes = [(f[0], game[g[0]][0], game[g[0]][1], len(f[1])) for f, g in zip(files, (src, clip))]
+    return (STILL, files), sizes
+
+
+# Champions' abilities (Daruk's Protection, Urbosa's Fury...): each is a spirit actor that the game keeps parked
+# far away and brings to Link while the ability shows; its effects (ELink) and sounds (SLink) are its own.
+CHAMPIONS = ('Goron', 'Gerudo', 'Rito', 'Zora')
+SPIRIT_KEEP = ('ElinkUser', 'SlinkUser')
+# The ghost's own effects and sounds are Link's (runtime/hle/coop.c emits Daruk's barrier, "Kago_Shield", on it)
+GHOST_XLINK = ('ElinkUser', 'SlinkUser', 'XlinkUser')
+ACTOR_LINKS = ('elink', 'slink', 'xlink')  # their ActorInfo counterparts
+
+
+def spirit_anim(files, spirit, name, play=None):
+    """(name, [its list]) and the list's size entry: the spirit's own sequences plus the monk AI's "Wait" playing
+    its first one (or the one named play)"""
+    as_user = link_target(Aamp(files['Actor/ActorLink/%s.bxml' % spirit][1]))['ASUser'][2]
+    src = 'Actor/ASList/%s.baslist' % as_user
+    aslist = Aamp(files[src][1])
+    defines = next(l for l in aslist.root[1] if l[0] == crc('ASDefines'))
+    entries = [{p[0]: p[2] for p in params} for _, params in defines[2]]
+    pick = [e for e in entries if e[crc('Name')] == play] if play else entries[:1]
+    add_sequence(aslist, 'Wait', pick[0][crc('Filename')])
+    new = ('Actor/ASList/%s.baslist' % name, aslist.write(), files[src][2])
+    return (name, [new]), [(new[0], src, len(files[src][1]), len(new[1]))]
+
+
+BLADE_PREFIX = 'CoopB'
+BLADE_WEAPONS = ('Weapon_Sword_', 'Weapon_Lsword_', 'Weapon_Spear_')  # (runtime/hle/coop.c blade_name)
+BLADE_OFF = ('PhysicsUser', 'AttentionUser', 'ChemicalUser')
+LINK_FALLBACK = {}  # weapon link: (monk link, its size)
+
+
+def blade_pack(donor, pack, weapon, name):
+    """The weapon's own pack as the actor name: its class, AI, model and effects, but no physics and no attention
+    (held by the ghost, it must not fall or be picked up). Its files and the ActorLink's size entry."""
+    files = {n: (n, d, a) for n, d, a in sarc_read(pack)}
+    src = 'Actor/ActorLink/%s.bxml' % weapon
+    link_raw = files.pop(src)[1]
+    link = Aamp(link_raw)
+    users = link_target(link)
+    for user in BLADE_OFF:  # (no physics: it does not fall; no attention: no "Take"; no chemistry: it does not burn)
+        if user in users:
+            users[user][2] = 'Dummy'
+    new = ('Actor/ActorLink/%s.bxml' % name, link.write(), files_align(pack, src))
+    out = list(files.values()) + [new]
+    # (sized from the weapon's own link; LINK_FALLBACK: from the monk's, where the table lacks the weapon's)
+    donor_link = 'Actor/ActorLink/%s.bxml' % DONOR
+    LINK_FALLBACK[src] = (donor_link, len(next(d for n, d, _ in sarc_read(donor) if n == donor_link)))
+    return out, [(new[0], src, len(link_raw), len(new[1]))]
+
+
+def files_align(pack, rel):
+    return next(a for n, _, a in sarc_read(pack) if n == rel)
+
+
+def blade_actor_info(info, name, weapon):
+    actors, hashes = info['Actors'], info['Hashes']
+    by_name = {a['name']: a for a in actors}
+    if name in by_name:
+        raise ValueError('ActorInfo already has %s' % name)
+    entry = dict(by_name[weapon])
+    entry['name'] = name
+    entry['traverseDist'] = TRAVERSE_DIST  # (kept as far away as the ghost)
+    if [h & 0xFFFFFFFF for h in hashes] != sorted(h & 0xFFFFFFFF for h in hashes) or len(hashes) != len(actors):
+        raise ValueError('ActorInfo: Hashes not sorted alongside Actors')
+    h = crc(name)
+    i = bisect.bisect_left([x & 0xFFFFFFFF for x in hashes], h)
+    actors.insert(i, entry)
+    hashes.insert(i, h if h < 1 << 31 else U32(h))
+
+
 def rsize(n):
     return (n + 31) & ~31
 
@@ -602,7 +709,10 @@ def build(romfs, out_dir, name):
     player = {n: b for n, b, _ in sarc_read(yaz0_decompress(title[pack_rel % 'GameROMPlayer']))}
     player_model = next((b for n, b in player.items() if n.startswith('Actor/ModelList/')), None)
     targets = next((l for l in Aamp(player_model).root[1] if l[0] == crc('AnmTarget')), None) if player_model else None
-    files, derived = build_pack(donor, look, name, clips=player_clips(player), targets=targets)
+    link_raw = player.get('Actor/ActorLink/GameROMPlayer.bxml')  # (without it the ghost stays silent and plain)
+    player_link = link_target(Aamp(link_raw)) if link_raw else {}
+    files, derived = build_pack(donor, look, name, clips=player_clips(player), targets=targets,
+                                set_users={k: player_link[k][2] for k in GHOST_XLINK if k in player_link})
     packs = {name: sarc_write(files)}
     anim = (name, [f for f in files if f[0].startswith(('Actor/ASList/%s.' % name, 'Actor/AS/%s_' % name))])
     for key, piece in PIECES.items():
@@ -610,6 +720,8 @@ def build(romfs, out_dir, name):
                                                piece, anim, targets=targets)
         packs[name + key] = sarc_write(piece_files)
         derived += piece_derived
+    still, still_derived = still_list(anim, name, derived)
+    derived += still_derived
     weapons = {}  # copy name: weapon
     for f in sorted(os.listdir(os.path.join(romfs, 'Actor', 'Pack'))):
         weapon = f[:-len('.sbactorpack')]
@@ -618,7 +730,7 @@ def build(romfs, out_dir, name):
         copy = GEAR_PREFIX + weapon[len('Weapon'):]
         pack = yaz0_decompress(read(pack_rel % weapon))
         try:
-            plays = weapon_anim({n: (n, d, a) for n, d, a in sarc_read(pack)}, weapon, copy, anim)
+            plays = weapon_anim({n: (n, d, a) for n, d, a in sarc_read(pack)}, weapon, copy, still)
             if plays is None:
                 continue
             weapon_files, weapon_derived = build_pack(donor, pack, copy, weapon, plays[0])
@@ -628,16 +740,64 @@ def build(romfs, out_dir, name):
         packs[copy] = sarc_write(weapon_files)
         derived += weapon_derived + plays[1]
         weapons[copy] = weapon
+    for champion in CHAMPIONS:  # a champion's ability: its spirit, without its AI, carried like a weapon
+        spirit = 'Dm_Npc_%s_HeroSoul_Kago' % champion
+        if pack_rel % spirit not in title:
+            continue
+        copy = '%s_Kago_%s' % (GEAR_PREFIX, champion)
+        pack = yaz0_decompress(title[pack_rel % spirit])
+        spirit_files = {n: (n, d, a) for n, d, a in sarc_read(pack)}
+        try:
+            plays = spirit_anim(spirit_files, spirit, copy)
+            spirit_out, spirit_derived = build_pack(donor, pack, copy, spirit, plays[0], keep=SPIRIT_KEEP)
+        except (KeyError, ValueError, StopIteration) as e:
+            print('coop_ghost_assets: skipped %s: %s' % (spirit, e), file=sys.stderr)
+            continue
+        packs[copy] = sarc_write(spirit_out)
+        derived += spirit_derived + plays[1]
+        weapons[copy] = spirit
+    blades = {}  # copy name: weapon (BLADE_PREFIX: the weapon's own actor without its physics, for its trail)
+    for weapon in sorted(weapons.values()):
+        if not weapon.startswith(BLADE_WEAPONS):
+            continue
+        copy = BLADE_PREFIX + weapon[len('Weapon'):]
+        pack = yaz0_decompress(read(pack_rel % weapon))
+        try:
+            blade_files, blade_derived = blade_pack(donor, pack, weapon, copy)
+        except (KeyError, ValueError, StopIteration) as e:
+            print('coop_ghost_assets: skipped %s: %s' % (copy, e), file=sys.stderr)
+            continue
+        packs[copy] = sarc_write(blade_files)
+        derived += blade_derived
+        blades[copy] = weapon
+    glider = 'PlayerStole2'  # the open paraglider, carried like a weapon (runtime/hle/coop.c: Weapon_PlayerStole2)
+    if pack_rel % glider in title:
+        copy = '%s_%s' % (GEAR_PREFIX, glider)
+        pack = yaz0_decompress(title[pack_rel % glider])
+        glider_files = {n: (n, d, a) for n, d, a in sarc_read(pack)}
+        try:
+            plays = spirit_anim(glider_files, glider, copy, play='Open')
+            glider_out, glider_derived = build_pack(donor, pack, copy, glider, plays[0], keep=('ElinkUser',))
+        except (KeyError, ValueError, StopIteration, IndexError) as e:
+            print('coop_ghost_assets: skipped %s: %s' % (glider, e), file=sys.stderr)
+        else:
+            packs[copy] = sarc_write(glider_out)
+            derived += glider_derived + plays[1]
+            weapons[copy] = glider
 
     info_z = read(info_rel)
     info_raw = yaz0_decompress(info_z)
     info_doc = TypedByml(info_raw)
     version = info_doc._u(2, 2)
-    info = build_actor_info(info_doc.parse(), name)
+    info = build_actor_info(info_doc.parse(), name, links_from='GameROMPlayer')
     for key, piece in PIECES.items():
         build_actor_info(info, name + key, piece)
     for copy, weapon in weapons.items():
-        build_actor_info(info, copy, weapon)
+        # (a weapon copy keeps the monk's effect users: it is no weapon actor, and a weapon's effects may expect one)
+        build_actor_info(info, copy, weapon, links_from=weapon if not copy.startswith(GEAR_PREFIX + '_Weapon') and
+                         ('_Kago_' in copy or copy.endswith('_PlayerStole2')) else None)
+    for copy, weapon in blades.items():
+        blade_actor_info(info, copy, weapon)
     info_new = byml_write(info, version)
 
     table = Rstb(yaz0_decompress(read(rstb_rel)))
@@ -645,6 +805,9 @@ def build(romfs, out_dir, name):
     pack_size = 'Actor/Pack/%s.bactorpack'  # (the table names a Yaz0 file without the 's')
     for rel, src, was, now in derived + [(pack_size % n, pack_size % DONOR, len(donor), len(p)) for n, p in packs.items()]:
         base = table.get(src)
+        if base is None and src in LINK_FALLBACK:
+            src, was = LINK_FALLBACK[src]
+            base = table.get(src)
         if base is None:
             raise ValueError('RSTB: no entry for %s' % src)
         if table.get(rel) is not None:  # (a game path with the same crc32 would need the name table)

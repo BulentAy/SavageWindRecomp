@@ -261,8 +261,8 @@ class Build(unittest.TestCase):
         by_name = {a['name']: a for a in info['Actors']}
         self.assertEqual([h & 0xFFFFFFFF for h in info['Hashes']], [g.crc(a['name']) for a in info['Actors']])
         t = g.Rstb(self.read('System/Resource/ResourceSizeTable.product.srsizetable'))
-        for copy, weapon, as_user in (('CoopW_Sword_001', 'Weapon_Sword_001', 'Ghost'),
-                                      ('CoopW_Bow_027', 'Weapon_Bow_027', 'Ghost'),
+        for copy, weapon, as_user in (('CoopW_Sword_001', 'Weapon_Sword_001', 'CoopWStill'),
+                                      ('CoopW_Bow_027', 'Weapon_Bow_027', 'CoopWStill'),
                                       ('CoopW_Sword_019', 'Weapon_Sword_019', 'CoopW_Sword_019')):
             files = {n: b for n, b, _ in g.sarc_read(self.read('Actor/Pack/%s.sbactorpack' % copy))}
             users = {k: v[2] for k, v in g.link_target(g.Aamp(files['Actor/ActorLink/%s.bxml' % copy])).items()}
@@ -271,6 +271,10 @@ class Build(unittest.TestCase):
             self.assertEqual((by_name[copy]['bfres'], by_name[copy]['instSize']), (weapon, g.INST_SIZE))
             self.assertGreaterEqual(t.get('Actor/Pack/%s.bactorpack' % copy), 64 << 10)
             self.assertIn('Actor/ASList/%s.baslist' % as_user, files)
+            if as_user == 'CoopWStill':  # a weapon without its own AS stands still, never plays Link's body clips
+                seq = {p[0][2]: p[1][2] for _, p in g.Aamp(files['Actor/ASList/CoopWStill.baslist']).objects()}
+                self.assertEqual(seq, {'Wait': 'CoopWStill_Wait'})
+                self.assertIn('Actor/AS/CoopWStill_Wait.bas', files)
         seq = {p[0][2]: p[1][2] for _, p in g.Aamp(files['Actor/ASList/CoopW_Sword_019.baslist']).objects()}
         self.assertEqual(seq, {'Break': 'FileBreak', 'Equiped': 'FileEquiped', 'Wait': 'FileEquiped'})
         self.assertIn('Actor/AS/FileEquiped.bas', files)

@@ -32,14 +32,14 @@ def relay(port=0, sync_time="1"):
 def peer(port):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as sock, sock.makefile("rb") as lines:
         hello, pid, version, challenge, build, feature = lines.readline().split()
-        assert (build, feature) == (b"cd57b23fa4bbad65", b"1")
+        assert (build, feature) == (b"cd57b23fa4bbad65", b"2")
         assert hello == b"HELLO" and int(pid) > 0 and version == b"6" and len(challenge) == 16
         int(challenge, 16)
         yield sock, lines, pid, challenge
 
 
 def auth(challenge, password=PASSWORD):
-    return b"VER 6 cd57b23fa4bbad65 1\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
+    return b"VER 6 cd57b23fa4bbad65 2\nAUTH " + hashlib.sha256(challenge + password.encode()).hexdigest().encode() + b"\n"
 
 
 class RelayTest(unittest.TestCase):
@@ -57,16 +57,16 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(lines.readline(), b"")
             with peer(port) as (other, response, _, second_nonce):
                 self.assertNotEqual(nonce, second_nonce)
-                other.sendall(b"VER 6 cd57b23fa4bbad65 1\nMTX " + MTX + b"\n")
+                other.sendall(b"VER 6 cd57b23fa4bbad65 2\nMTX " + MTX + b"\n")
                 self.assertEqual(response.readline(), b"DENY\n")
                 self.assertEqual(response.readline(), b"")
 
     def test_refuses_wrong_version(self):
         with relay() as port:
-            for version in (b"VER 5", b"VER 6 0123456789abcdef 1", b"VER 6 cd57b23fa4bbad65 2"):
+            for version in (b"VER 5", b"VER 6 0123456789abcdef 1", b"VER 6 cd57b23fa4bbad65 3"):
                 with peer(port) as (sock, lines, _, _):
                     sock.sendall(version + b"\n")
-                    self.assertEqual(lines.readline(), b"REFUSE 6 cd57b23fa4bbad65 1\n")
+                    self.assertEqual(lines.readline(), b"REFUSE 6 cd57b23fa4bbad65 2\n")
                     self.assertEqual(lines.readline(), b"")
 
     def test_split_coalesced_forward_with_id_no_echo_and_bye(self):
@@ -111,8 +111,8 @@ class RelayTest(unittest.TestCase):
                 a.sendall(b"ACT " + body + invalid + b"\n")
             suffix = b" CoopClip_MoveUpper_2 3 CoopClip_WeaponEquipOn_4 12"
             near = b"1 0 0 0.3 0 1 0 0.8 0 0 1 -0.2"
-            a.sendall(b"ACT " + body + suffix + b" Weapon_Sword_001 " + MTX + b" - - - - -\n")
-            suffix += b" Weapon_Sword_001 " + near + b" B50 " + near + b" - - - - -"
+            a.sendall(b"ACT " + body + suffix + b" Weapon_Sword_001 " + MTX + b" - - - - - - - - -\n")
+            suffix += b" Weapon_Sword_001 " + near + b" B50 " + near + b" - - - - - - - - -"
             a.sendall(b"ACT " + body + suffix + b"\n")
             self.assertEqual(rx.readline(), b"ACT " + aid + b" " + body + suffix + b"\n")
             self.assertEqual(legacy.readline(), b"MTX " + aid + b" " + body + b"\n")
@@ -135,7 +135,7 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(rx.readline(), b"WELCOME\n")
             self.assertEqual(ack.readline(), b"WELCOME\n")
             near = MTX.replace(b"123.5", b"-0.32").replace(b"-24", b"0.82").replace(b"8.25", b"0.23")
-            for bad in (b"6 -", b"1 x", b"-1 -", b"1 Weapon_Sword_001", b"1 Sword_001 " + near,
+            for bad in (b"10 -", b"1 x", b"-1 -", b"1 Weapon_Sword_001", b"1 Sword_001 " + near,
                         b"1 Weapon_Sword-001 " + near, b"1 Weapon_" + b"A" * 17 + b" " + near,
                         b"1 Weapon_Sword_001 " + MTX, b"1 Weapon_Sword_001 " + near.replace(b"1 0 0", b"0 0 0", 1)):
                 a.sendall(b"WPN " + bad + b"\n")
@@ -183,7 +183,7 @@ class RelayTest(unittest.TestCase):
         with relay() as port, peer(port) as (sock, lines, _, nonce):
             sock.sendall(auth(nonce))
             self.assertEqual(lines.readline(), b"WELCOME\n")
-            sock.sendall(b"X" * 3001)
+            sock.sendall(b"X" * 6145)
             self.assertEqual(lines.readline(), b"")
 
 

@@ -12,16 +12,16 @@ import re
 import secrets
 import socket
 
-VERSION = b"6 cd57b23fa4bbad65 1"  # transport, main NSO build prefix, co-op schema
+VERSION = b"6 cd57b23fa4bbad65 2"  # transport, main NSO build prefix, co-op schema
 MAX_LINE = 400
-MAX_ACTION = 3000
+MAX_ACTION = 6144
 MAX_CLIENTS = 16
 MAX_PENDING = 16 * 1024
 DECIMAL = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 INTEGER = re.compile(rb"[+-]?[0-9]+")
 CLIP = re.compile(rb"[A-Za-z0-9_]{1,63}")
 WEAPON = re.compile(rb"Weapon_[A-Za-z0-9_]{1,16}")
-GEAR_SLOTS = 6
+GEAR_SLOTS = 10  # (runtime/coop_net.h COOP_GEAR_SLOTS)
 GEAR_REACH = 4.0
 
 
@@ -71,7 +71,7 @@ def action_gear(fields):
         if not gear([str(slot).encode(), *fields[:size]]):
             return False
         fields = fields[size:]
-        if size == 13 and fields and fields[0] in (b"B26", b"B50", b"B92", b"B104"):
+        if size == 13 and fields and fields[0] in (b"B10", b"B26", b"B34", b"B50", b"B92", b"B104"):
             if not gear([str(slot).encode(), b"Weapon_Grip", *fields[1:13]]):
                 return False
             fields = fields[13:]
@@ -134,7 +134,7 @@ async def serve(host, port, password):
         challenge = secrets.token_hex(8).encode("ascii")
 
         async def handshake():
-            writer.write(b"HELLO " + pid + b" 6 " + challenge + b" cd57b23fa4bbad65 1\n")
+            writer.write(b"HELLO " + pid + b" 6 " + challenge + b" " + VERSION.split(b" ", 1)[1] + b"\n")
             version = await read_fields(reader)
             if version != [b"VER", *VERSION.split()]:
                 writer.write(b"REFUSE " + VERSION + b"\n" if version[:1] == [b"VER"] else b"DENY\n")

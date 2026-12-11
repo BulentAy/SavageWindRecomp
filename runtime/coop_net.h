@@ -25,7 +25,7 @@ enum { COOP_CLIP_LAYERS = 3 };
 
 // Worn weapons (WPN records): the Weapon_* actors on a Link, each with its pose in that Link's frame (row-major
 // 3x4, |translation| <= COOP_GEAR_REACH m), so a ghost carries them on its back or in its hand. Name "" = empty.
-enum { COOP_GEAR_SLOTS = 6, COOP_GEAR_NAME = 24 };
+enum { COOP_GEAR_SLOTS = 10, COOP_GEAR_NAME = 24 };  // (10: worn gear, the glider and ability effects; one digit on the wire)
 #define COOP_GEAR_REACH 4.0f
 typedef struct {
     char name[COOP_GEAR_NAME];

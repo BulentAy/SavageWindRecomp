@@ -45,6 +45,9 @@
     X(coop_bind_init)        /* ModelBindInfo constructor */ \
     X(coop_bind_calc)        /* ModelBindInfo::calc (patched: runtime/hle/coop.c rt_coop_bind_calc) */ \
     X(coop_link_acquire)     /* ActorLinkConstDataAccess::acquire */ \
+    X(coop_xlink_emit)       /* actor XLink: emit a key, handle out in x8 (Daruk's shield: "Kago_Shield") */ \
+    X(coop_xlink_kill)       /* XLink handle: kill */ \
+    X(coop_slink_emit)       /* actor sound: emit a key (x2 0), handle out in x8 */ \
     X(ui_control_layer)       /* a UI screen's input layer (runtime/menu_wrap.c) */ \
     X(pouch_lock)             /* native recursive inventory mutex */ \
     X(pouch_unlock)           \

@@ -652,7 +652,7 @@ BLADE_OFF = ('PhysicsUser', 'AttentionUser', 'ChemicalUser')
 LINK_FALLBACK = {}  # weapon link: (monk link, its size)
 
 
-def blade_pack(donor, pack, weapon, name):
+def blade_pack(donor, pack, weapon, name, special=False):
     """The weapon's own pack as the actor name: its class, AI, model and effects, but no physics and no attention
     (held by the ghost, it must not fall or be picked up). Its files and the ActorLink's size entry."""
     files = {n: (n, d, a) for n, d, a in sarc_read(pack)}
@@ -663,12 +663,25 @@ def blade_pack(donor, pack, weapon, name):
     for user in BLADE_OFF:  # (no physics: it does not fall; no attention: no "Take"; no chemistry: it does not burn)
         if user in users:
             users[user][2] = 'Dummy'
+    # A special blade's trail callback (1.9.0 0x7001510a90) reads the AnimationInfo of the actor it plays on, which a
+    # weapon lacks (its holder, the Player, has it): the copy takes the Player's (resident in TitleBG.pack).
+    if special and crc('AnimationInfo') in users and users[crc('AnimationInfo')][2] == 'Dummy':
+        users[crc('AnimationInfo')][2] = 'GameROMPlayer'
+    elif special:  # (the runtime then plays no trail on it: coop.c trail_safe)
+        print('coop_ghost_assets: %s has no AnimationInfo user; its trail stays off' % name, file=sys.stderr)
     new = ('Actor/ActorLink/%s.bxml' % name, link.write(), files_align(pack, src))
     out = list(files.values()) + [new]
     # (sized from the weapon's own link; LINK_FALLBACK: from the monk's, where the table lacks the weapon's)
     donor_link = 'Actor/ActorLink/%s.bxml' % DONOR
     LINK_FALLBACK[src] = (donor_link, len(next(d for n, d, _ in sarc_read(donor) if n == donor_link)))
     return out, [(new[0], src, len(link_raw), len(new[1]))]
+
+
+def special_blade(romfs, weapon, pack):
+    """A blade with an effect set of its own or of its effect user: one whose trail reads its actor's AnimationInfo"""
+    users = link_target(Aamp(next(d for n, d, _ in sarc_read(pack) if n == 'Actor/ActorLink/%s.bxml' % weapon)))
+    elink = users['ElinkUser'][2] if 'ElinkUser' in users else weapon
+    return any(os.path.exists(os.path.join(romfs, 'Effect', '%s.sesetlist' % n)) for n in (weapon, elink))
 
 
 def files_align(pack, rel):
@@ -763,7 +776,7 @@ def build(romfs, out_dir, name):
         copy = BLADE_PREFIX + weapon[len('Weapon'):]
         pack = yaz0_decompress(read(pack_rel % weapon))
         try:
-            blade_files, blade_derived = blade_pack(donor, pack, weapon, copy)
+            blade_files, blade_derived = blade_pack(donor, pack, weapon, copy, special=special_blade(romfs, weapon, pack))
         except (KeyError, ValueError, StopIteration) as e:
             print('coop_ghost_assets: skipped %s: %s' % (copy, e), file=sys.stderr)
             continue

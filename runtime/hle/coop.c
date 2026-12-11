@@ -831,8 +831,8 @@ static void actor_diag(uint64_t link, const float l[12]) {
 // Effects Link's XLink plays (the spin attack, a charge level) go to the free slots as items "Weapon_XL<key>", and
 // the ghost's XLink (Link's) plays them. Ambient keys every actor plays stay out; Daruk's and Urbosa's keys go their
 // own way (fx_keys, the spirit copy). Of a weapon's own keys only a blade's trail ("Blur_Default", as
-// Weapon_X<slot>) is sent, and played only on a CoopB_ blade (real_blade): on a monk-class copy the trail crashed
-// the game's effect update (1.9.0, read at 0x8).
+// Weapon_X<slot>) is sent, and played only on a CoopB_ blade (real_blade, trail_safe): on a monk-class copy the trail
+// crashed the game's effect update (1.9.0, read at 0x8).
 #define XFX_PREFIX "Weapon_X"
 // Only keys seen played safely on the ghost (a monk-class actor with Link's effect users) are sent or played:
 // another of Link's keys may expect the Player's own state, as the sword trail expected a weapon's.
@@ -849,29 +849,40 @@ static bool blade_name(const char *weapon) {  // a sword, two-handed sword or sp
            !strncmp(weapon, "Weapon_Spear_", 13);
 }
 
-// A blade with an effect set of its own (Effect/<weapon or its effect user>.sesetlist, 1.9.0: guardian, elemental, champion and other
-// special blades): its trail crashed the game's effect update on the ghost's copy (read at 0x8, as on the monk-class
-// copy), so it is neither sent nor played; the blade itself is still carried. (1.9.0: such a trail's emitter callback,
-// 0x7001510a90, reads its holder's ActorParam (+0x570, +0x148, +0x2c0) via 0x700152ff4c; the copy has no holder, the
-// game gives a static stand-in without one, and the read of +8 of null faults. The Master Sword's own trail has no
-// such callback: played on the ghost without fault, it is not listed.)
-static bool own_effects(const char *weapon) {
+// A special blade (1.9.0: an effect set of its own or of its effect user, tools/coop_ghost_assets.py special_blade).
+static bool special_blade(const char *weapon) {
     static const char *const list[] = {
         "Lsword_013", "Lsword_014", "Lsword_015", "Lsword_016", "Lsword_017", "Lsword_018", "Lsword_023", "Lsword_033",
         "Lsword_034", "Lsword_035", "Spear_013", "Spear_014", "Spear_015", "Spear_016", "Spear_017", "Spear_018",
         "Spear_023", "Spear_033", "Spear_034", "Spear_035", "Sword_007", "Sword_008", "Sword_009", "Sword_013",
         "Sword_014", "Sword_015", "Sword_016", "Sword_017", "Sword_018", "Sword_020", "Sword_023", "Sword_033",
         "Sword_034", "Sword_035", "Sword_048", "Sword_049", "Sword_050", "Sword_056", "Sword_059", "Sword_061",
-        "Sword_062", "Sword_500", "Sword_502",
-        // (and those whose effect user is such an actor: big boomerang, torch, boomerang, fire rod, Sword_502's)
-        "Lsword_051", "Sword_043", "Sword_051", "Sword_060", "Sword_503"};
-    static int all = -1;  // (diagnostic, SAVAGEWIND_COOP_ALLTRAILS: play them anyway)
-    if (all < 0) all = getenv("SAVAGEWIND_COOP_ALLTRAILS") != NULL;
-    if (all || strncmp(weapon, "Weapon_", 7)) return false;
+        "Sword_062", "Sword_070", "Sword_500", "Sword_502", "Lsword_051", "Sword_043", "Sword_051", "Sword_060",
+        "Sword_503"};
+    if (strncmp(weapon, "Weapon_", 7)) return false;
     for (size_t i = 0; i < sizeof list / sizeof *list; i++)
         if (!strcmp(weapon + 7, list[i])) return true;
     return false;
 }
+
+// Whether a blade copy can play its trail: a special one needs the AnimationInfo the callback below reads (ActorParam
+// +0x148, +0x2c0); a copy built before the copies took the Player's would fault (null + 8). A plain one needs none.
+// (read_ptr peeks: a gone or unready actor reads 0, no trail)
+static bool trail_safe(const char *weapon, uint64_t blade) {
+    if (!blade) return false;
+    if (!special_blade(weapon)) return true;
+    uint64_t param = read_ptr(blade + 0x570), info = param ? read_ptr(param + 0x148) : 0, anims = info ? read_ptr(info + 0x2c0) : 0;
+    static char told[COOP_GEAR_NAME];  // (once a blade)
+    if (!anims && strcmp(told, weapon))
+        snprintf(told, sizeof told, "%s", weapon), LOG("[coop] TRAIL OFF %s: param=%#llx info=%#llx (no AnimationInfo)\n",
+                                                      weapon, (unsigned long long)param, (unsigned long long)info);
+    return anims != 0;
+}
+
+// A special blade's trail (guardian, elemental, champion...: an effect set of its own) has an emitter callback (1.9.0
+// 0x7001510a90) that reads the AnimationInfo of the actor it plays on (ActorParam +0x148, via 0x700152ff4c); a weapon
+// has none (the Player, its holder, has), and on the ghost's copy the read of null faulted. The copy takes the
+// Player's (tools/coop_ghost_assets.py special_blade), so every blade's trail is sent and played.
 
 _Static_assert(COOP_GEAR_SLOTS <= 10, "Weapon_X<slot>: one digit");
 
@@ -880,13 +891,14 @@ static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear 
     unsigned nfx = 0;
     for (int t = -1; t < COOP_GEAR_SLOTS && nfx < COOP_GEAR_SLOTS; t++) {  // (t >= 0: a blade's trail, slot t)
         uint64_t a = t < 0 ? link : next[t];
-        if (!a || (a & 7) || (t >= 0 && (!blade_name(gear[t].name) || own_effects(gear[t].name))))
-            continue;  // (only a plain blade's trail is sent)
+        if (!a || (a & 7) || (t >= 0 && !blade_name(gear[t].name))) continue;  // (only a blade's trail is sent)
         char keys[512];
         xlink_keys(a, keys, sizeof keys);
         for (char *k = keys, *end; *k && nfx < COOP_GEAR_SLOTS; k = end) {
             end = k + strcspn(k, " ");
             if (*end) *end++ = 0;
+            // (a held blade: only its trail; a guardian blade's energy ("Light") sits on bones its own animation
+            // places, which the copy does not play: on the ghost it hung off the blade)
             if (t < 0 ? !mirrored_key(k) : strcmp(k, "Blur_Default")) continue;
             snprintf(fx[nfx].name, sizeof fx[nfx].name, XFX_PREFIX "%c%s", t < 0 ? 'L' : '0' + t, k);
             bool twice = false;  // (the same key on the same actor)
@@ -1231,7 +1243,28 @@ static bool fx_release(Cpu *c, uint64_t actor, bool kill) {
 
 // The ghost's weapons, each update while it is alive and placed at g.
 static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, const float g[12],
-                       const CoopGear in[COOP_GEAR_SLOTS]) {
+                       const CoopGear in_[COOP_GEAR_SLOTS]) {
+    // (test, SAVAGEWIND_COOP_BLADE_TEST=<w>,<w>...: the ghost's blade is each of these in turn, 240 updates each)
+    enum { TESTS = 64 };
+    static char tests[TESTS][COOP_GEAR_NAME];
+    static int ntests = -1;
+    CoopGear tin[COOP_GEAR_SLOTS];
+    const CoopGear *in = in_;
+    if (ntests < 0) {
+        ntests = 0;
+        const char *e = getenv("SAVAGEWIND_COOP_BLADE_TEST");
+        for (const char *p = e; p && *p && ntests < TESTS; p += *p == ',') {
+            size_t len = strcspn(p, ",");
+            if (len && len < COOP_GEAR_NAME) memcpy(tests[ntests], p, len), tests[ntests++][len] = 0;
+            p += len;
+        }
+    }
+    if (ntests) {
+        memcpy(tin, in_, sizeof tin);
+        for (int s = 0; s < COOP_GEAR_SLOTS; s++)
+            if (blade_name(tin[s].name)) strcpy(tin[s].name, tests[frame / 240 % (uint64_t)ntests]);
+        in = tin;
+    }
     gear_wake(c, frame);
     int request_slot = -1;
     for (int s = 0; s < COOP_GEAR_SLOTS; s++) {
@@ -1277,8 +1310,8 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
                           // (slot w as it is this update: one not yet updated, w > s, waits for the next)
                           : w >= 0 && w < COOP_GEAR_SLOTS && w != s && !strcmp(key, "Blur_Default") &&
                                     !strcmp(carried.slot[w].name, in[w].name) && carried.pending != (unsigned)w + 1 &&
-                                    real_blade(carried.slot[w].name) && !own_effects(carried.slot[w].name) &&
-                                    frame > carried.slot[w].woke
+                                    real_blade(carried.slot[w].name) && frame > carried.slot[w].woke &&
+                                    trail_safe(carried.slot[w].name, carried.slot[w].actor)
                               ? carried.slot[w].actor
                               : 0;
             if (!fx_done[s] && on && frame >= fx_next[s]) {

@@ -1380,8 +1380,10 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
             compose(g, in[s].m, real);  // where the sender's weapon is, on the ghost's body
             if (joint) {
                 compose(bone, in[s].grip, at);
-                // The joint keeps the weapon in the ghost's hand; when the ghost's pose differs from the sender's
-                // (a layer it does not mirror), that hand is somewhere else: then show the weapon where it really is.
+                // The joint keeps the weapon in the ghost's hand. When the ghost's pose differs from the sender's (a
+                // clip that arrives late, a layer it does not mirror), that hand is somewhere else: a blade stays in
+                // it, as the ghost holds it (a two-handed charge's clip came ~0.3 s late: in the air beside the ghost,
+                // it looked dropped); other gear goes where it really is (a shield surfed on, a bow aimed on a layer).
                 const float off = distance((float[]){at[3], at[7], at[11]}, (float[]){real[3], real[7], real[11]});
                 float tr = 0;  // trace of Ra^T Rr, each column normalised (a scaled joint or copy keeps its angle)
                 for (int k = 0; k < 3; k++) {
@@ -1404,10 +1406,10 @@ static void carry_gear(Cpu *c, uint64_t creator, uint64_t frame, uint64_t link, 
                         need[0], need[1], need[2], need[3], need[4], need[5], need[6], need[7], need[8], need[9], need[10],
                         need[11]);
                 }
-                // hysteresis: leave the hand at 25 cm, come back under 15 cm
-                sl->loose = sl->loose ? off > 0.15f : off > 0.25f;  // (the turn is taken from the sender below)
-                if (sl->loose) memcpy(at, real, sizeof at);
-                else  // in the ghost's hand (or on its back), turned the way the sender's weapon is turned: even with
+                // hysteresis: off the hand at 25 cm, back under 15 cm
+                sl->loose = sl->loose ? off > 0.15f : off > 0.25f;
+                if (sl->loose && !blade_name(sl->name)) memcpy(at, real, sizeof at);
+                else if (!sl->loose)  // in the ghost's hand (or on its back), turned the way the sender's weapon is turned: even with
                     for (int k = 0; k < 12; k++)  // the same clips the ghost's wrist differs by up to ~50 degrees
                         if (k % 4 != 3) at[k] = real[k];  // (the game's own arm control: shield arm, IK)
             } else memcpy(at, real, sizeof at);

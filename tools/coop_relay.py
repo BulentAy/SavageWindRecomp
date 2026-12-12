@@ -22,7 +22,7 @@ INTEGER = re.compile(rb"[+-]?[0-9]+")
 CLIP = re.compile(rb"[A-Za-z0-9_]{1,63}")
 WEAPON = re.compile(rb"Weapon_[A-Za-z0-9_]{1,16}")
 GEAR_SLOTS = 10  # (runtime/coop_net.h COOP_GEAR_SLOTS)
-GEAR_REACH = 4.0
+GEAR_REACH = 16.0  # (= COOP_GEAR_REACH: a thrown weapon flies ~12 m/s)
 
 
 def matrix(fields):

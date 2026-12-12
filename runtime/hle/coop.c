@@ -925,6 +925,22 @@ static void mirror_keys(uint64_t link, uint64_t next[COOP_GEAR_SLOTS], CoopGear 
                 }
 }
 
+// Whether this actor moved more than 2 cm since the last scan (a few remembered: the ones near Link).
+static bool moving(uint64_t actor, const float w[12]) {
+    static struct { uint64_t actor; float at[3]; } last[16];
+    static unsigned next;
+    for (unsigned k = 0; k < sizeof last / sizeof *last; k++) {
+        if (last[k].actor != actor) continue;
+        const float d = distance(last[k].at, (float[]){w[3], w[7], w[11]});
+        last[k].at[0] = w[3], last[k].at[1] = w[7], last[k].at[2] = w[11];
+        return d > 0.02f;
+    }
+    last[next].actor = actor;
+    last[next].at[0] = w[3], last[next].at[1] = w[7], last[next].at[2] = w[11];
+    next = (next + 1) % (sizeof last / sizeof *last);
+    return true;
+}
+
 static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
     uint64_t creator = read_ptr(g_site.coop_actor_creator), sentinel = creator + 0x38;
     uint32_t meta[2];
@@ -958,7 +974,7 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
         if (!strcmp(full, "PlayerStole2") && actor_calc(a) && pose(a, w)) {
             relative(l, w, seen[n].g.m);
             const float *r = seen[n].g.m;
-            if (fabsf(r[3]) > 3.5f || fabsf(r[7]) > 3.5f || fabsf(r[11]) > 3.5f) continue;  // (the wire reach is 4 m)
+            if (fabsf(r[3]) > 3.5f || fabsf(r[7]) > 3.5f || fabsf(r[11]) > 3.5f) continue;  // (an open glider: on Link)
             strcpy(seen[n].g.name, "Weapon_PlayerStole2");
             seen[n].g.bone = 0;
             memset(seen[n].g.grip, 0, sizeof seen[n].g.grip);
@@ -974,10 +990,13 @@ static void scan_gear(Cpu *c, uint64_t link, const float l[12]) {
         // shortcut: sheaths/quivers lack the weapon owner link; resolve their model-bind parent before supporting nearby accessory wearers.
         bool accessory = !strncmp(name, "Weapon_Quiver_", 14) || strstr(name, "sheath_") || strstr(name, "Sheath_");
         // A thrown weapon has no bind while it flies but is still Link's: it is sent where it is (no joint), so the
-        // ghost's copy flies too. (unverified in game: whether the owner link survives the throw)
+        // ghost's copy flies too (the owner link survives the throw: a boomerang, measured).
         // (within the gear reach the wire carries: farther it would go as "-", deleting and respawning the copy)
+        // Past 4 m only while it still moves: one lying on the ground, still Link's, would hold a slot 16 m around.
+        const bool near = fabsf(r[3]) < 4.f && fabsf(r[7]) < 4.f && fabsf(r[11]) < 4.f;
         const bool thrown = !bind && owner == link && fabsf(r[3]) < COOP_GEAR_REACH - 0.1f &&
-                            fabsf(r[7]) < COOP_GEAR_REACH - 0.1f && fabsf(r[11]) < COOP_GEAR_REACH - 0.1f;
+                            fabsf(r[7]) < COOP_GEAR_REACH - 0.1f && fabsf(r[11]) < COOP_GEAR_REACH - 0.1f &&
+                            (moving(a, w) || near);  // (only Link's loose weapons are remembered)
         if ((!bind && !thrown) ||
             (bind && owner != link && (!accessory || hypotf(r[3], r[11]) > 1.2f || r[7] < -0.5f || r[7] > 2.5f)))
             continue;
